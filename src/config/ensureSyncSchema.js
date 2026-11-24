@@ -234,6 +234,27 @@ async function ensureTenantSyncSchema(sequelize) {
     try {
       await sequelize.query("ALTER TABLE courier_companies ADD COLUMN IF NOT EXISTS transporter_id VARCHAR(100);").catch(() => {});
     } catch (ccErr) {}
+
+    // Ensure pdf_files table exists in tenant DB for isolated PDF storage
+    try {
+      await sequelize.query(`
+        CREATE TABLE IF NOT EXISTS pdf_files (
+          id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+          title VARCHAR(255) NOT NULL,
+          description TEXT,
+          file_url VARCHAR(500) NOT NULL,
+          file_key VARCHAR(255) NOT NULL,
+          type VARCHAR(20) NOT NULL DEFAULT 'pdf',
+          uploaded_by UUID,
+          product_id UUID,
+          created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+          updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+        );
+        CREATE INDEX IF NOT EXISTS idx_pdf_files_created_at ON pdf_files (created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_pdf_files_uploaded_by ON pdf_files (uploaded_by);
+        CREATE INDEX IF NOT EXISTS idx_pdf_files_product_id ON pdf_files (product_id);
+      `).catch(() => {});
+    } catch (pdfErr) {}
   } catch (err) {
     console.warn('⚠️ [ensureTenantSyncSchema] Warning:', err.message);
   }

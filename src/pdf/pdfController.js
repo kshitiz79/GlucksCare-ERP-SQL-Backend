@@ -5,6 +5,9 @@ const multer = require('multer');
 const path = require('path');
 const { v4: uuidv4 } = require('uuid');
 
+const defaultDb = require('../config/database');
+const getModels = (req) => req.db || (req.app && req.app.get('models')) || defaultDb;
+
 // Multer configuration for file upload
 const storage = multer.memoryStorage();
 const upload = multer({
@@ -22,32 +25,46 @@ const upload = multer({
   }
 });
 
-
 const uploadMiddleware = upload.single('pdf');
 
-// GET all PDF files
+// GET all PDF files (scoped to the authenticated company tenant)
 const getAllPdfFiles = async (req, res) => {
   try {
-    const PdfFile = req.app.get('models').PdfFile;
+    const models = getModels(req);
+    const PdfFile = models.PdfFile;
+    if (!PdfFile) {
+      return res.status(500).json({
+        success: false,
+        message: 'PdfFile model not found in tenant database'
+      });
+    }
+
+    const include = [];
+    if (models.User) {
+      include.push({
+        model: models.User,
+        as: 'uploader',
+        attributes: ['id', 'name', 'email'],
+        required: false
+      });
+    }
+    if (models.Product) {
+      include.push({
+        model: models.Product,
+        as: 'product',
+        attributes: ['id', 'name', 'image'],
+        required: false
+      });
+    }
+
     const pdfFiles = await PdfFile.findAll({
       order: [['created_at', 'DESC']],
-      include: [
-        {
-          model: req.app.get('models').User,
-          as: 'uploader',
-          attributes: ['id', 'name', 'email']
-        },
-        {
-          model: req.app.get('models').Product,
-          as: 'product',
-          attributes: ['id', 'name', 'image']
-        }
-      ]
+      include
     });
 
     // Fix URL for existing files that don't have the protocol
     const fixedPdfFiles = pdfFiles.map(pdf => {
-      const pdfData = pdf.toJSON();
+      const pdfData = pdf.toJSON ? pdf.toJSON() : { ...pdf };
       if (pdfData.file_url && !pdfData.file_url.startsWith('http')) {
         pdfData.file_url = `https://${pdfData.file_url}`;
       }
@@ -68,24 +85,37 @@ const getAllPdfFiles = async (req, res) => {
   }
 };
 
-// GET PDF file by ID (metadata)
+// GET PDF file by ID (metadata, scoped to tenant)
 const getPdfFileById = async (req, res) => {
   try {
-    const PdfFile = req.app.get('models').PdfFile;
-    const pdfFile = await PdfFile.findByPk(req.params.id, {
-      include: [
-        {
-          model: req.app.get('models').User,
-          as: 'uploader',
-          attributes: ['id', 'name', 'email']
-        },
-        {
-          model: req.app.get('models').Product,
-          as: 'product',
-          attributes: ['id', 'name', 'image']
-        }
-      ]
-    });
+    const models = getModels(req);
+    const PdfFile = models.PdfFile;
+    if (!PdfFile) {
+      return res.status(500).json({
+        success: false,
+        message: 'PdfFile model not found in tenant database'
+      });
+    }
+
+    const include = [];
+    if (models.User) {
+      include.push({
+        model: models.User,
+        as: 'uploader',
+        attributes: ['id', 'name', 'email'],
+        required: false
+      });
+    }
+    if (models.Product) {
+      include.push({
+        model: models.Product,
+        as: 'product',
+        attributes: ['id', 'name', 'image'],
+        required: false
+      });
+    }
+
+    const pdfFile = await PdfFile.findByPk(req.params.id, { include });
 
     if (!pdfFile) {
       return res.status(404).json({
@@ -94,7 +124,7 @@ const getPdfFileById = async (req, res) => {
       });
     }
 
-    const pdfData = pdfFile.toJSON();
+    const pdfData = pdfFile.toJSON ? pdfFile.toJSON() : { ...pdfFile };
     if (pdfData.file_url && !pdfData.file_url.startsWith('http')) {
       pdfData.file_url = `https://${pdfData.file_url}`;
     }
@@ -112,7 +142,7 @@ const getPdfFileById = async (req, res) => {
   }
 };
 
-// CREATE a new PDF file (upload to B2)
+// CREATE a new PDF file (upload to B2 and save in company tenant DB)
 const createPdfFile = async (req, res) => {
   try {
     if (!req.file) {
@@ -131,7 +161,15 @@ const createPdfFile = async (req, res) => {
       return res.status(400).json({ success: false, message: 'Type is required' });
     }
 
-    const PdfFile = req.app.get('models').PdfFile;
+    const models = getModels(req);
+    const PdfFile = models.PdfFile;
+    if (!PdfFile) {
+      return res.status(500).json({
+        success: false,
+        message: 'PdfFile model not found in tenant database'
+      });
+    }
+
     const s3Client = require('../config/b2Config');
 
     const fileExtension = path.extname(req.file.originalname) || '.pdf';
@@ -149,8 +187,7 @@ const createPdfFile = async (req, res) => {
 
     await s3Client.send(new PutObjectCommand(uploadParams));
 
-    // Keep stored file_url as an internal URL or placeholder; do NOT rely on it being publicly accessible if bucket is private
-    const publicUrl = `https://${process.env.B2_S3_ENDPOINT.replace(/^https?:\/\//, '')}/${process.env.B2_S3_BUCKET_NAME}/${fileName}`;
+    const publicUrl = `https://${(process.env.B2_S3_ENDPOINT || '').replace(/^https?:\/\//, '')}/${process.env.B2_S3_BUCKET_NAME}/${fileName}`;
 
     const pdfData = {
       title,
@@ -161,7 +198,9 @@ const createPdfFile = async (req, res) => {
       product_id: product_id || null
     };
 
-    if (req.user && req.user.id) pdfData.uploaded_by = req.user.id;
+    if (req.user && req.user.id) {
+      pdfData.uploaded_by = req.user.id;
+    }
 
     const pdfFile = await PdfFile.create(pdfData);
 
@@ -179,10 +218,15 @@ const createPdfFile = async (req, res) => {
   }
 };
 
-// UPDATE a PDF file (metadata)
+// UPDATE a PDF file (metadata, scoped to tenant)
 const updatePdfFile = async (req, res) => {
   try {
-    const PdfFile = req.app.get('models').PdfFile;
+    const models = getModels(req);
+    const PdfFile = models.PdfFile;
+    if (!PdfFile) {
+      return res.status(500).json({ success: false, message: 'PdfFile model not found in tenant database' });
+    }
+
     const pdfFile = await PdfFile.findByPk(req.params.id);
 
     if (!pdfFile) {
@@ -197,7 +241,6 @@ const updatePdfFile = async (req, res) => {
     if (title !== undefined) pdfFile.title = title;
     if (description !== undefined) pdfFile.description = description;
     if (type !== undefined) {
-      // Validate type
       if (type !== 'pdf' && type !== 'brochure') {
         return res.status(400).json({
           success: false,
@@ -224,10 +267,15 @@ const updatePdfFile = async (req, res) => {
   }
 };
 
-// DELETE a PDF file (remove from B2 and DB)
+// DELETE a PDF file (remove from B2 and DB, scoped to tenant)
 const deletePdfFile = async (req, res) => {
   try {
-    const PdfFile = req.app.get('models').PdfFile;
+    const models = getModels(req);
+    const PdfFile = models.PdfFile;
+    if (!PdfFile) {
+      return res.status(500).json({ success: false, message: 'PdfFile model not found in tenant database' });
+    }
+
     const pdfFile = await PdfFile.findByPk(req.params.id);
 
     if (!pdfFile) {
@@ -243,7 +291,11 @@ const deletePdfFile = async (req, res) => {
       Key: pdfFile.file_key
     };
 
-    await s3Client.send(new DeleteObjectCommand(deleteParams));
+    try {
+      await s3Client.send(new DeleteObjectCommand(deleteParams));
+    } catch (s3Err) {
+      console.warn('S3 delete warning (file may already be removed):', s3Err.message);
+    }
     await pdfFile.destroy();
 
     res.json({ success: true, message: 'PDF file deleted successfully' });
@@ -253,21 +305,19 @@ const deletePdfFile = async (req, res) => {
   }
 };
 
-// NEW: Return a presigned GET URL valid for a short time
+// Presigned GET URL for secure viewing
 const getPdfSignedUrl = async (req, res) => {
   try {
-    const PdfFile = req.app.get('models').PdfFile;
-    const pdfFile = await PdfFile.findByPk(req.params.id);
-    if (!pdfFile) {
-      console.error('getPdfSignedUrl: PDF not found for id', req.params.id);
-      return res.status(404).json({ success: false, message: 'PDF file not found' });
+    const models = getModels(req);
+    const PdfFile = models.PdfFile;
+    if (!PdfFile) {
+      return res.status(500).json({ success: false, message: 'PdfFile model not found in tenant database' });
     }
 
-    console.log('getPdfSignedUrl: found DB record:', {
-      id: pdfFile.id,
-      file_key: pdfFile.file_key,
-      file_url: pdfFile.file_url
-    });
+    const pdfFile = await PdfFile.findByPk(req.params.id);
+    if (!pdfFile) {
+      return res.status(404).json({ success: false, message: 'PDF file not found' });
+    }
 
     const s3Client = require('../config/b2Config');
 
@@ -286,8 +336,6 @@ const getPdfSignedUrl = async (req, res) => {
       Key: pdfFile.file_key
     };
 
-    console.log('getPdfSignedUrl: presign params:', getObjectParams);
-
     const command = new GetObjectCommand(getObjectParams);
 
     let signedUrl;
@@ -295,12 +343,9 @@ const getPdfSignedUrl = async (req, res) => {
       signedUrl = await getSignedUrl(s3Client, command, { expiresIn: 900 });
     } catch (presignErr) {
       console.error('Presigner error:', presignErr && presignErr.message ? presignErr.message : presignErr);
-      // return safe, descriptive error to client
       return res.status(500).json({ success: false, message: `Presigner failed: ${presignErr.message || presignErr}` });
     }
 
-    console.log('Generated signedUrl (first 200 chars):', String(signedUrl).slice(0, 200));
-    // Basic sanity check
     if (typeof signedUrl !== 'string' || !/^https?:\/\//i.test(signedUrl)) {
       console.error('getPdfSignedUrl: generated signedUrl invalid:', signedUrl);
       return res.status(500).json({ success: false, message: 'Generated signed URL is invalid' });
@@ -316,7 +361,7 @@ const getPdfSignedUrl = async (req, res) => {
       }
     });
   } catch (error) {
-    console.error('Error in getPdfSignedUrl (unexpected):', error);
+    console.error('Error in getPdfSignedUrl:', error);
     res.status(500).json({ success: false, message: error.message || 'Server error' });
   }
 };
