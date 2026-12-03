@@ -49,7 +49,7 @@ const getAllExpenses = async (req, res) => {
       whereClause.user_id = userId;
     }
 
-    const isLean = lean === 'true' || (!userId && isFullAccessRole);
+    const isLean = lean === 'true' || (lean !== 'false' && !userId && isFullAccessRole);
 
     const findOptions = {
       where: whereClause,
@@ -62,7 +62,7 @@ const getAllExpenses = async (req, res) => {
     const userInclude = {
       model: User,
       as: 'UserInfo',
-      attributes: ['id', 'name', 'email', 'is_active']
+      attributes: ['id', 'name', 'email', 'role', 'head_office_id', 'is_active']
     };
 
     if (shouldFilterActiveOnly) {
@@ -82,7 +82,7 @@ const getAllExpenses = async (req, res) => {
 
     const expenses = await Expense.findAll(findOptions);
 
-    // Gather unique user_ids and dates from expenses to attach confirmed visit counts
+    // Gather unique user_ids and dates from expenses to attach confirmed visit counts and Head Office names
     const userIds = [...new Set(expenses.map(e => e.user_id).filter(Boolean))];
     const dates = [...new Set(expenses.map(e => {
       if (!e.date) return null;
@@ -91,6 +91,39 @@ const getAllExpenses = async (req, res) => {
     }).filter(Boolean))];
 
     const visitMap = {};
+    const userHqMap = {};
+    if (userIds.length > 0) {
+      try {
+        const sequelize = req.app.get('sequelize');
+        const hqRows = await sequelize.query(
+          `
+          SELECT uho.user_id::text AS user_id, ho.id::text AS hq_id, ho.name AS hq_name
+          FROM user_head_offices uho
+          JOIN head_offices ho ON uho.head_office_id = ho.id
+          WHERE uho.user_id::text IN (:userIds)
+          UNION
+          SELECT u.id::text AS user_id, ho.id::text AS hq_id, ho.name AS hq_name
+          FROM users u
+          JOIN head_offices ho ON u.head_office_id = ho.id
+          WHERE u.id::text IN (:userIds)
+          `,
+          {
+            replacements: { userIds: userIds.map(String) },
+            type: sequelize.QueryTypes.SELECT
+          }
+        );
+        hqRows.forEach(r => {
+          const uid = String(r.user_id);
+          if (!userHqMap[uid]) userHqMap[uid] = [];
+          if (r.hq_name && !userHqMap[uid].includes(r.hq_name)) {
+            userHqMap[uid].push(r.hq_name);
+          }
+        });
+      } catch (hqErr) {
+        console.warn('Error fetching user head offices in getAllExpenses:', hqErr.message);
+      }
+    }
+
     if (userIds.length > 0 && dates.length > 0) {
       try {
         const sequelize = req.app.get('sequelize');

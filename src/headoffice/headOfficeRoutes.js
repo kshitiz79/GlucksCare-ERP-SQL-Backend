@@ -13,25 +13,25 @@ const {
   deleteHeadOffice
 } = require('./headOfficeController');
 
-// GET all head offices
-router.get('/', getAllHeadOffices);
+// GET all head offices (tenant-scoped)
+router.get('/', optionalAuth, getAllHeadOffices);
 
 // GET head offices by state for State Head users
 router.get('/by-state', authMiddleware, getHeadOfficesByStateForStateHead);
 
 // GET head office by ID
-router.get('/:id', getHeadOfficeById);
+router.get('/:id', optionalAuth, getHeadOfficeById);
 
 // BULK CREATE head offices (supports nested areas)
 router.post('/bulk', optionalAuth, createBulkHeadOffices);
 
 // CREATE a new head office
-router.post('/', createHeadOffice);
+router.post('/', authMiddleware, createHeadOffice);
 
 // UPDATE a head office
-router.put('/:id', updateHeadOffice);
+router.put('/:id', authMiddleware, updateHeadOffice);
 
 // DELETE a head office
-router.delete('/:id', deleteHeadOffice);
+router.delete('/:id', authMiddleware, deleteHeadOffice);
 
 module.exports = router;

@@ -465,11 +465,19 @@ const getAllUsers = async (req, res) => {
     // Fetch users with pagination
     const includes = [];
     if (req.query.minimal === 'true') {
-      includes.push({
-        model: Designation || models.Designation,
-        as: 'designation',
-        attributes: ['id', 'name']
-      });
+      includes.push(
+        {
+          model: Designation || models.Designation,
+          as: 'designation',
+          attributes: ['id', 'name']
+        },
+        {
+          model: HeadOffice,
+          as: 'headOffices',
+          attributes: ['id', 'name'],
+          through: { attributes: [] }
+        }
+      );
     } else {
       includes.push(
         {
