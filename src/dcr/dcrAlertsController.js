@@ -42,8 +42,15 @@ const getDcrAlerts = async (req, res) => {
     const todayIST = getISTDateString();
     const checkDate = date || todayIST;
 
-    // Get all active users
-    const activeUsers = await User.findAll({
+    // Roles that do not do field work — same exclusion list as getUserWiseVisits
+    const EXCLUDED_ROLES = ['super admin', 'admin', 'super_admin', 'superadmin', 'opps team', 'opps_team', 'accounts', 'logistics'];
+    const isExcludedRole = (roleStr) => {
+      if (!roleStr || typeof roleStr !== 'string') return false;
+      return EXCLUDED_ROLES.includes(roleStr.trim().toLowerCase());
+    };
+
+    // Get all active field users (exclude admin/ops/accounts/logistics)
+    const allActiveUsers = await User.findAll({
       where: { is_active: true },
       attributes: ['id', 'name', 'employee_code', 'role', 'head_office_id'],
       include: [
@@ -56,6 +63,7 @@ const getDcrAlerts = async (req, res) => {
         }
       ]
     });
+    const activeUsers = allActiveUsers.filter(u => !isExcludedRole(u.role));
 
     // Fetch all visits for today
     const dateWhere = {
@@ -156,43 +164,53 @@ const getDcrAlerts = async (req, res) => {
       });
     }
 
-    // ALERT 2: GPS Mismatch Detected (visits with suspicious coordinates)
+    // ALERT 2: GPS Mismatch Detected — one alert per user (deduplicated)
     if (!type || type === 'warning') {
+      // Group bad-GPS visits by user so a single user with many null-GPS visits
+      // produces exactly one alert (with a count in the description).
+      const gpsBadByUser = new Map(); // user_id -> { user, count, firstVisitTime }
+
       allVisits.forEach(visit => {
-        // Check for suspicious patterns: exact 0,0 coordinates, or very high precision repeats
-        if ((visit.latitude === 0 && visit.longitude === 0) || 
+        if ((visit.latitude === 0 && visit.longitude === 0) ||
             (visit.latitude === null || visit.longitude === null)) {
           const user = activeUsers.find(u => u.id === visit.user_id);
-          if (user) {
-            const hqName = user.headOffices && user.headOffices.length > 0 
-              ? user.headOffices[0].name 
-              : 'Unknown HQ';
+          if (!user) return;
 
-            const visitTime = new Date(visit.created_at || visit.createdAt);
-            const timeStr = visitTime.toLocaleTimeString('en-IN', { 
-              hour: '2-digit', 
-              minute: '2-digit',
-              timeZone: 'Asia/Kolkata'
-            });
-
-            alerts.push({
-              id: `gps-mismatch-${visit.id}`,
-              type: 'warning',
-              severity: 'medium',
-              title: 'GPS Mismatch Detected',
-              description: `${user.name} (${hqName}) at ${timeStr} — Invalid GPS coordinates detected.`,
-              user_id: user.id,
-              user_name: user.name,
-              hq: hqName,
-              timestamp: visitTime.toISOString(),
-              metadata: {
-                visit_id: visit.id,
-                latitude: visit.latitude,
-                longitude: visit.longitude
-              }
-            });
+          if (!gpsBadByUser.has(user.id)) {
+            gpsBadByUser.set(user.id, { user, count: 0, firstVisitTime: visit.created_at || visit.createdAt });
           }
+          gpsBadByUser.get(user.id).count += 1;
         }
+      });
+
+      gpsBadByUser.forEach(({ user, count, firstVisitTime }) => {
+        const hqName = user.headOffices && user.headOffices.length > 0
+          ? user.headOffices[0].name
+          : 'Unknown HQ';
+
+        const visitTime = new Date(firstVisitTime);
+        const timeStr = visitTime.toLocaleTimeString('en-IN', {
+          hour: '2-digit',
+          minute: '2-digit',
+          timeZone: 'Asia/Kolkata'
+        });
+
+        const countLabel = count > 1 ? ` (${count} visits affected)` : '';
+
+        alerts.push({
+          id: `gps-mismatch-${user.id}`,
+          type: 'warning',
+          severity: 'medium',
+          title: 'GPS Mismatch Detected',
+          description: `${user.name} (${hqName}) at ${timeStr} — Invalid GPS coordinates detected${countLabel}.`,
+          user_id: user.id,
+          user_name: user.name,
+          hq: hqName,
+          timestamp: visitTime.toISOString(),
+          metadata: {
+            affected_visits_count: count
+          }
+        });
       });
     }
 
