@@ -648,6 +648,76 @@ const getUserWiseVisits = async (req, res) => {
         visits: item.visits,
         targetDate: complianceTargetDate
       });
+
+      // GPS accuracy: percentage of confirmed visits with valid (non-null, non-zero) coordinates
+      const confirmedVisits = item.visits.filter(v => v.confirmed || v.visit_confirmed);
+      const totalConfirmed = confirmedVisits.length;
+      if (totalConfirmed > 0) {
+        const validGpsCount = confirmedVisits.filter(v =>
+          v.latitude && v.longitude &&
+          !(v.latitude === 0 && v.longitude === 0)
+        ).length;
+        item.gps_accuracy = Math.round((validGpsCount / totalConfirmed) * 100);
+        // Fake GPS: visits with zero/null coordinates or exactly (0,0)
+        item.fake_gps_count = confirmedVisits.filter(v =>
+          !v.latitude || !v.longitude || (v.latitude === 0 && v.longitude === 0)
+        ).length;
+      } else {
+        item.gps_accuracy = null;
+        item.fake_gps_count = 0;
+      }
+
+      // Working hours: difference between earliest and latest confirmed visit timestamp
+      if (confirmedVisits.length > 0) {
+        const times = confirmedVisits
+          .map(v => v.created_at || v.createdAt)
+          .filter(Boolean)
+          .map(t => new Date(t).getTime())
+          .filter(t => !isNaN(t));
+        if (times.length > 0) {
+          const minTime = Math.min(...times);
+          const maxTime = Math.max(...times);
+          const diffMs = maxTime - minTime;
+          const diffMins = Math.round(diffMs / 60000);
+          if (diffMins >= 60) {
+            const hrs = Math.floor(diffMins / 60);
+            const mins = diffMins % 60;
+            item.working_hours_formatted = mins > 0 ? `${hrs}h ${mins}m` : `${hrs}h`;
+          } else if (diffMins > 0) {
+            item.working_hours_formatted = `${diffMins}m`;
+          } else {
+            // Single visit — show it as 1 call with no spread
+            item.working_hours_formatted = '< 1h';
+          }
+        } else {
+          item.working_hours_formatted = null;
+        }
+      } else {
+        item.working_hours_formatted = null;
+      }
+
+      // Order value: sum products_detailed or count visits with product_id
+      // products_detailed may be a JSON array of products with qty/amount; fall back to count
+      let orderTotal = 0;
+      confirmedVisits.forEach(v => {
+        if (v.products_detailed) {
+          try {
+            const pd = typeof v.products_detailed === 'string'
+              ? JSON.parse(v.products_detailed)
+              : v.products_detailed;
+            if (Array.isArray(pd)) {
+              pd.forEach(p => {
+                const qty = Number(p.qty || p.quantity || 0);
+                const price = Number(p.price || p.amount || p.unit_price || 0);
+                orderTotal += qty * price;
+              });
+            }
+          } catch (_) {}
+        }
+      });
+      item.order_value_total = orderTotal > 0
+        ? `₹${orderTotal.toLocaleString('en-IN')}`
+        : null;
     });
 
     const firstCallSummary = {
