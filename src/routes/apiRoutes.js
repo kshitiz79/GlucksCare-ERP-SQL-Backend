@@ -65,6 +65,7 @@ const ledgerRoutes = require('../ledger/ledgerRoutes');
 const purchaseRoutes = require('../purchase/purchaseRoutes');
 const challanRoutes = require('../challan/challanRoutes');
 const inventoryRoutes = require('../inventory/inventoryRoutes');
+const orderRoutes = require('../order/orderRoutes');
 
 // Expenses & Payroll
 const expenseRoutes = require('../expencse/expenseRoutes');
@@ -173,6 +174,7 @@ router.use('/ledger', ledgerRoutes);
 router.use('/purchases', purchaseRoutes);
 router.use('/challans', challanRoutes);
 router.use('/inventory', inventoryRoutes);
+router.use('/orders', orderRoutes);
 
 router.use('/expenses', expenseRoutes);
 router.use('/expense-settings', expenseSettingRoutes);

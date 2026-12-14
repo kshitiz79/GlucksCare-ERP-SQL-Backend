@@ -59,6 +59,8 @@ const Purchase = require('../purchase/Purchase');
 const PurchaseItem = require('../purchase/PurchaseItem');
 const Challan = require('../challan/Challan');
 const ChallanItem = require('../challan/ChallanItem');
+const Order = require('../order/Order');
+const OrderItem = require('../order/OrderItem');
 
 const Address = require('../Address/Address');
 const CourierCompany = require('../courierCompany/CourierCompany');
@@ -161,6 +163,8 @@ function initTenantModels(targetSequelize) {
     PurchaseItem: PurchaseItem(targetSequelize),
     Challan: Challan(targetSequelize),
     ChallanItem: ChallanItem(targetSequelize),
+    Order: Order(targetSequelize),
+    OrderItem: OrderItem(targetSequelize),
     Area: Area(targetSequelize),
     Beat: Beat(targetSequelize),
     BeatArea: BeatArea(targetSequelize),

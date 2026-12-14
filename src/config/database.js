@@ -103,6 +103,8 @@ const Purchase = require('../purchase/Purchase');
 const PurchaseItem = require('../purchase/PurchaseItem');
 const Challan = require('../challan/Challan');
 const ChallanItem = require('../challan/ChallanItem');
+const Order = require('../order/Order');
+const OrderItem = require('../order/OrderItem');
 
 const Address = require('../Address/Address');
 const CourierCompany = require('../courierCompany/CourierCompany');
@@ -206,6 +208,8 @@ const models = {
   PurchaseItem: PurchaseItem(sequelize),
   Challan: Challan(sequelize),
   ChallanItem: ChallanItem(sequelize),
+  Order: Order(sequelize),
+  OrderItem: OrderItem(sequelize),
   Area: Area(sequelize),
   Beat: Beat(sequelize),
   BeatArea: BeatArea(sequelize),

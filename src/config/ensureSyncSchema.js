@@ -255,6 +255,55 @@ async function ensureTenantSyncSchema(sequelize) {
         CREATE INDEX IF NOT EXISTS idx_pdf_files_product_id ON pdf_files (product_id);
       `).catch(() => {});
     } catch (pdfErr) {}
+
+    // Ensure orders and order_items tables exist in tenant DB
+    try {
+      await sequelize.query(`
+        CREATE TABLE IF NOT EXISTS orders (
+          id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+          order_number VARCHAR(50) NOT NULL UNIQUE,
+          order_date DATE NOT NULL DEFAULT CURRENT_DATE,
+          user_id UUID NOT NULL,
+          user_name VARCHAR(255),
+          party_type VARCHAR(30) NOT NULL DEFAULT 'none',
+          party_id UUID,
+          party_name VARCHAR(255),
+          total_items INTEGER NOT NULL DEFAULT 0,
+          total_quantity INTEGER NOT NULL DEFAULT 0,
+          total_amount DECIMAL(15, 2) NOT NULL DEFAULT 0.00,
+          status VARCHAR(30) NOT NULL DEFAULT 'pending',
+          remarks TEXT,
+          created_by UUID,
+          updated_by UUID,
+          created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+          updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+        );
+        CREATE INDEX IF NOT EXISTS idx_orders_user_id ON orders (user_id);
+        CREATE INDEX IF NOT EXISTS idx_orders_date ON orders (order_date DESC);
+        CREATE INDEX IF NOT EXISTS idx_orders_status ON orders (status);
+        CREATE INDEX IF NOT EXISTS idx_orders_party ON orders (party_type, party_id);
+
+        CREATE TABLE IF NOT EXISTS order_items (
+          id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+          order_id UUID NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+          product_id UUID NOT NULL,
+          product_name VARCHAR(255) NOT NULL,
+          salt_name VARCHAR(255),
+          pack_size VARCHAR(100),
+          unit_name VARCHAR(100),
+          quantity INTEGER NOT NULL DEFAULT 1,
+          free_quantity INTEGER NOT NULL DEFAULT 0,
+          rate DECIMAL(12, 2) NOT NULL DEFAULT 0.00,
+          discount_percent DECIMAL(5, 2) NOT NULL DEFAULT 0.00,
+          line_total DECIMAL(15, 2) NOT NULL DEFAULT 0.00,
+          notes VARCHAR(255),
+          created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+          updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+        );
+        CREATE INDEX IF NOT EXISTS idx_order_items_order_id ON order_items (order_id);
+        CREATE INDEX IF NOT EXISTS idx_order_items_product_id ON order_items (product_id);
+      `).catch(() => {});
+    } catch (ordErr) {}
   } catch (err) {
     console.warn('⚠️ [ensureTenantSyncSchema] Warning:', err.message);
   }

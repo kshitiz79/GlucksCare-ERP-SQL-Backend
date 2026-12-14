@@ -483,5 +483,19 @@ module.exports = (db) => {
     }
   }
 
+  // Order & OrderItem associations
+  if (db.Order && db.OrderItem) {
+    db.Order.hasMany(db.OrderItem, { foreignKey: 'order_id', as: 'items', onDelete: 'CASCADE' });
+    db.OrderItem.belongsTo(db.Order, { foreignKey: 'order_id', as: 'order' });
+  }
+  if (db.Order && db.User) {
+    db.Order.belongsTo(db.User, { foreignKey: 'user_id', as: 'user' });
+    db.User.hasMany(db.Order, { foreignKey: 'user_id', as: 'orders' });
+  }
+  if (db.OrderItem && db.Product) {
+    db.OrderItem.belongsTo(db.Product, { foreignKey: 'product_id', as: 'product' });
+    db.Product.hasMany(db.OrderItem, { foreignKey: 'product_id', as: 'orderItems' });
+  }
+
   return db;
 };
