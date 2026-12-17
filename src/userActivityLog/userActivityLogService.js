@@ -2,6 +2,57 @@
 
 const { UserActivityLog } = require('../config/database');
 
+const ensuredDbPromises = new Map();
+
+const ensureActivityLogSchema = async (sequelize) => {
+    if (!sequelize) return;
+    const key = sequelize.config?.database || 'default';
+    if (ensuredDbPromises.has(key)) {
+        return ensuredDbPromises.get(key);
+    }
+
+    const promise = (async () => {
+        try {
+            await sequelize.query(`
+                CREATE TABLE IF NOT EXISTS user_activity_logs (
+                    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                    user_id UUID REFERENCES users(id) ON DELETE SET NULL,
+                    email VARCHAR(255),
+                    action VARCHAR(255) NOT NULL,
+                    ip_address VARCHAR(255),
+                    user_agent TEXT,
+                    device_id VARCHAR(255),
+                    level VARCHAR(20) NOT NULL DEFAULT 'INFO',
+                    category VARCHAR(50) NOT NULL DEFAULT 'AUTH',
+                    module VARCHAR(80),
+                    method VARCHAR(15),
+                    endpoint VARCHAR(500),
+                    status_code INTEGER,
+                    duration_ms INTEGER,
+                    message TEXT,
+                    details JSONB,
+                    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+                    updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+                );
+                ALTER TABLE user_activity_logs ADD COLUMN IF NOT EXISTS level VARCHAR(20) NOT NULL DEFAULT 'INFO';
+                ALTER TABLE user_activity_logs ADD COLUMN IF NOT EXISTS category VARCHAR(50) NOT NULL DEFAULT 'AUTH';
+                ALTER TABLE user_activity_logs ADD COLUMN IF NOT EXISTS module VARCHAR(80);
+                ALTER TABLE user_activity_logs ADD COLUMN IF NOT EXISTS method VARCHAR(15);
+                ALTER TABLE user_activity_logs ADD COLUMN IF NOT EXISTS endpoint VARCHAR(500);
+                ALTER TABLE user_activity_logs ADD COLUMN IF NOT EXISTS status_code INTEGER;
+                ALTER TABLE user_activity_logs ADD COLUMN IF NOT EXISTS duration_ms INTEGER;
+                ALTER TABLE user_activity_logs ADD COLUMN IF NOT EXISTS message TEXT;
+            `);
+        } catch (err) {
+            ensuredDbPromises.delete(key);
+            console.warn(`[Activity Log Schema Warning (${key})]:`, err.message);
+        }
+    })();
+
+    ensuredDbPromises.set(key, promise);
+    return promise;
+};
+
 const inferMetaFromAction = (action = '') => {
     const upper = String(action).toUpperCase();
     if (upper.includes('FAIL') || upper.includes('ERROR') || upper.includes('CRASH') || upper.includes('EXCEPTION')) {
@@ -55,6 +106,10 @@ class UserActivityLogService {
                 TargetModel = UserActivityLog;
             }
 
+            if (TargetModel?.sequelize) {
+                await ensureActivityLogSchema(TargetModel.sequelize);
+            }
+
             const inferred = inferMetaFromAction(data.action);
             const level = (data.level || inferred.level || 'INFO').toUpperCase();
             const category = (data.category || inferred.category || 'AUTH').toUpperCase();
@@ -88,4 +143,5 @@ class UserActivityLogService {
     }
 }
 
+UserActivityLogService.ensureActivityLogSchema = ensureActivityLogSchema;
 module.exports = UserActivityLogService;

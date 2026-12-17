@@ -383,6 +383,14 @@ async function initializeDatabase(sequelize) {
             console.warn('⚠️ Warning: Failed to alter tour_plans/tour_plan_days table:', tpErr.message);
         }
 
+        // Dynamically ensure user_activity_logs whole-software logging columns exist
+        try {
+            const { ensureTenantSyncSchema } = require('./ensureSyncSchema');
+            await ensureTenantSyncSchema(sequelize);
+        } catch (syncErr) {
+            console.warn('⚠️ Warning: Failed to run ensureTenantSyncSchema:', syncErr.message);
+        }
+
         return true;
     } catch (error) {
         console.error('❌ Unable to connect to PostgreSQL:', error);

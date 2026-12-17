@@ -5,6 +5,7 @@ const { Op, fn, col } = require('sequelize');
 const UserActivityLogService = require('./userActivityLogService');
 
 const getModels = (req) => req.db || (req.app && req.app.get('models')) || defaultDb;
+const getSequelize = (req) => req.tenantSequelize || (req.app && req.app.get('sequelize')) || defaultDb.sequelize;
 
 const isAllowedLogViewer = (user) => {
     if (!user || !user.role) return false;
@@ -16,6 +17,8 @@ const getActivityLogs = async (req, res) => {
     try {
         const models = getModels(req);
         const { UserActivityLog, User } = models;
+        const sequelize = UserActivityLog?.sequelize || getSequelize(req);
+        await UserActivityLogService.ensureActivityLogSchema(sequelize);
         if (!isAllowedLogViewer(req.user)) {
             return res.status(403).json({
                 success: false,
@@ -73,19 +76,23 @@ const getActivityLogs = async (req, res) => {
             if (endDate) range[Op.lte] = new Date(`${endDate}T23:59:59.999Z`);
             andConditions.push({ created_at: range });
         }
+        const hasUserAssoc = !!(User && UserActivityLog?.associations?.user);
         if (search && search.trim()) {
             const term = `%${search.trim()}%`;
+            const searchOr = [
+                { email: { [Op.iLike]: term } },
+                { action: { [Op.iLike]: term } },
+                { message: { [Op.iLike]: term } },
+                { endpoint: { [Op.iLike]: term } },
+                { module: { [Op.iLike]: term } },
+                { device_id: { [Op.iLike]: term } },
+                { ip_address: { [Op.iLike]: term } }
+            ];
+            if (hasUserAssoc) {
+                searchOr.push({ '$user.name$': { [Op.iLike]: term } });
+            }
             andConditions.push({
-                [Op.or]: [
-                    { email: { [Op.iLike]: term } },
-                    { action: { [Op.iLike]: term } },
-                    { message: { [Op.iLike]: term } },
-                    { endpoint: { [Op.iLike]: term } },
-                    { module: { [Op.iLike]: term } },
-                    { device_id: { [Op.iLike]: term } },
-                    { ip_address: { [Op.iLike]: term } },
-                    { '$user.name$': { [Op.iLike]: term } }
-                ]
+                [Op.or]: searchOr
             });
         }
 
@@ -96,7 +103,7 @@ const getActivityLogs = async (req, res) => {
             limit: parsedLimit,
             offset,
             order: [['created_at', 'DESC']],
-            include: User ? [
+            include: hasUserAssoc ? [
                 {
                     model: User,
                     as: 'user',
@@ -229,6 +236,8 @@ const reportClientError = async (req, res) => {
 const clearOldLogs = async (req, res) => {
     try {
         const { UserActivityLog } = getModels(req);
+        const sequelize = UserActivityLog?.sequelize || getSequelize(req);
+        await UserActivityLogService.ensureActivityLogSchema(sequelize);
         if (!isAllowedLogViewer(req.user)) {
             return res.status(403).json({ success: false, msg: 'Access denied' });
         }
