@@ -90,6 +90,7 @@ const { setupSocket } = require('./src/config/socketHandler');
 const { initMasterDatabase } = require('./src/platform/masterDb');
 const apiRoutes = require('./src/routes/apiRoutes');
 const platformRoutes = require('./src/platform/platformRoutes');
+const { activityAuditMiddleware, activityErrorMiddleware } = require('./src/middleware/activityAuditMiddleware');
 
 // Initialize and start server
 async function startServer() {
@@ -109,6 +110,10 @@ async function startServer() {
 
     // Setup Socket.IO authentication and event routing
     setupSocket(io, models);
+
+    // Automatic Whole-Software API & Error Activity Logger
+    app.use('/api', activityAuditMiddleware);
+    app.use('/dashboard', activityAuditMiddleware);
 
     // Mount Platform Super Admin & Multi-Tenant Provisioning Routes
     app.use('/api/platform', platformRoutes);
@@ -154,6 +159,9 @@ async function startServer() {
             });
         }
     });
+
+    // Global Express Unhandled Error Logger & Handler
+    app.use(activityErrorMiddleware);
 
     const PORT = process.env.PORT || 5051;
     server.listen(PORT, () => {

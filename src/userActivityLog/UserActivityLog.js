@@ -37,6 +37,40 @@ module.exports = (sequelize) => {
             type: DataTypes.STRING,
             allowNull: true
         },
+        level: {
+            type: DataTypes.STRING(20), // INFO, WARN, ERROR, CRITICAL
+            allowNull: false,
+            defaultValue: 'INFO'
+        },
+        category: {
+            type: DataTypes.STRING(50), // AUTH, API, ERROR, FRONTEND_ERROR, SYSTEM
+            allowNull: false,
+            defaultValue: 'AUTH'
+        },
+        module: {
+            type: DataTypes.STRING(80),
+            allowNull: true
+        },
+        method: {
+            type: DataTypes.STRING(15),
+            allowNull: true
+        },
+        endpoint: {
+            type: DataTypes.STRING(500),
+            allowNull: true
+        },
+        status_code: {
+            type: DataTypes.INTEGER,
+            allowNull: true
+        },
+        duration_ms: {
+            type: DataTypes.INTEGER,
+            allowNull: true
+        },
+        message: {
+            type: DataTypes.TEXT,
+            allowNull: true
+        },
         details: {
             type: DataTypes.JSONB,
             allowNull: true

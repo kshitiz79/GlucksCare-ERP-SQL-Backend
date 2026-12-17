@@ -750,9 +750,9 @@ const getOfflineBgTrackingById = async (req, res) => {
 
 const getUsersWithLocation = async (req, res) => {
   try {
-    const models = req.app.get('models');
+    const models = req.db || req.app.get('models');
     const { User, HeadOffice, Leave, DoctorVisit, ChemistVisit, StockistVisit, UserDevice, LocationPing, OfflineBgTracking } = models;
-    const sequelize = req.app.get('sequelize');
+    const sequelize = req.tenantSequelize || req.app.get('sequelize');
 
     // Get all active users
     const users = await User.findAll({
@@ -978,8 +978,9 @@ const getUsersWithLocation = async (req, res) => {
       let bearing = 'N';
       let batt = 85;
       let net = '4G';
-      let gps = true;
-      let at = `Near ${hqName}`;
+      let gps = false;
+      let accuracy = null;
+      let at = 'Awaiting GPS Fix';
 
       if (latestLocation) {
         lat = latestLocation.latitude;
@@ -991,6 +992,8 @@ const getUsersWithLocation = async (req, res) => {
         batt = latestLocation.battery_level || 85;
         net = latestLocation.network_type || '4G';
         gps = true;
+        accuracy = latestLocation.accuracy ? Math.round(latestLocation.accuracy) : 10;
+        at = `GPS: ${lat.toFixed(4)}, ${lng.toFixed(4)}`;
 
         if (ageSec <= 900) {
           if (speed > 3) {
@@ -1014,7 +1017,9 @@ const getUsersWithLocation = async (req, res) => {
         lat = hqLat + ((idx * 0.04) % 0.2) - 0.1;
         lng = hqLng + ((idx * 0.05) % 0.2) - 0.1;
         status = 'offline';
+        gps = false;
         ageSec = 7200;
+        at = 'No GPS fix recorded';
       }
 
       if (isOnLeave) {
@@ -1023,7 +1028,7 @@ const getUsersWithLocation = async (req, res) => {
         at = 'Approved Leave';
       }
 
-      const totalKm = Number((userDistanceMap[uid] || (locations.length > 5 ? 14.2 : 0)).toFixed(1));
+      const totalKm = Number((userDistanceMap[uid] || 0).toFixed(1));
       const visitsCount = userVisitCounts[uid] || 0;
 
       return {
@@ -1041,7 +1046,8 @@ const getUsersWithLocation = async (req, res) => {
         batt: Math.round(batt),
         net: net,
         gps: gps,
-        dev: userDeviceMap[uid] || 'Registered Device',
+        acc: accuracy,
+        dev: userDeviceMap[uid] || null,
         km: totalKm,
         vis: visitsCount,
         dcr: `${visitsCount} / ${Math.max(visitsCount, 6)}`,
@@ -1074,9 +1080,9 @@ const getUserDayTimeline = async (req, res) => {
     const { userId } = req.params;
     const { date } = req.query;
 
-    const models = req.app.get('models');
+    const models = req.db || req.app.get('models');
     const { User, HeadOffice, DoctorVisit, Doctor, ChemistVisit, Chemist, StockistVisit, Stockist, Attendance, Leave, UserDevice } = models;
-    const sequelize = req.app.get('sequelize');
+    const sequelize = req.tenantSequelize || req.app.get('sequelize');
 
     const user = await User.findByPk(userId, {
       include: [{ model: HeadOffice, as: 'HeadOffice', attributes: ['id', 'name', 'latitude', 'longitude'] }]
@@ -1106,22 +1112,29 @@ const getUserDayTimeline = async (req, res) => {
     }
 
     if (leaveRecord) {
-      return res.json({
-        success: true,
+      const leavePayload = {
         user: {
           id: user.id,
           n: user.name,
+          name: user.name,
           d: user.role || 'MSR',
+          role: user.role || 'MSR',
           hq: user.HeadOffice?.name || 'HQ',
           mgr: 'HQ Manager',
           s: 'on_leave',
           lat: user.HeadOffice?.latitude ? Number(user.HeadOffice.latitude) : 25.5,
           lng: user.HeadOffice?.longitude ? Number(user.HeadOffice.longitude) : 86.5
         },
+        leave: leaveRecord,
         empty: true,
         segs: [],
         track: [],
-        roll: { km: 0, work: 0, moving: 0, stopped: 0, stops: 0, doctors: 0, chemists: 0, dcr: "0 / 0", coverage: 0, gapMin: 0 }
+        roll: { km: 0, work: 0, moving: 0, stopped: 0, stops: 0, doctors: 0, chemists: 0, dcr: '0 / 0', coverage: 0, gapMin: 0 }
+      };
+      return res.json({
+        success: true,
+        ...leavePayload,
+        data: leavePayload
       });
     }
 
@@ -1134,23 +1147,26 @@ const getUserDayTimeline = async (req, res) => {
     }
 
     // 2. Fetch Doctor Visits
+    const docAlias = DoctorVisit?.associations?.DoctorInfo ? 'DoctorInfo' : 'Doctor';
     const doctorVisits = DoctorVisit ? await DoctorVisit.findAll({
       where: { user_id: userId, date: queryDate },
-      include: [{ model: Doctor, as: 'DoctorInfo', attributes: ['id', 'name', 'clinic_name', 'clinic_address', 'latitude', 'longitude'] }],
+      include: Doctor ? [{ model: Doctor, as: docAlias, attributes: ['id', 'name', 'clinic_name', 'clinic_address', 'latitude', 'longitude'], required: false }] : [],
       order: [['created_at', 'ASC']]
     }).catch(() => []) : [];
 
     // 3. Fetch Chemist Visits
+    const chemAlias = ChemistVisit?.associations?.ChemistInfo ? 'ChemistInfo' : 'Chemist';
     const chemistVisits = ChemistVisit ? await ChemistVisit.findAll({
       where: { user_id: userId, date: queryDate },
-      include: [{ model: Chemist, as: 'Chemist', attributes: ['id', 'name', 'shop_name', 'address', 'latitude', 'longitude'] }],
+      include: Chemist ? [{ model: Chemist, as: chemAlias, attributes: ['id', 'firm_name', 'contact_person_name', 'address', 'latitude', 'longitude'], required: false }] : [],
       order: [['created_at', 'ASC']]
     }).catch(() => []) : [];
 
     // 4. Fetch Stockist Visits
+    const stockAlias = StockistVisit?.associations?.StockistInfo ? 'StockistInfo' : 'Stockist';
     const stockistVisits = StockistVisit ? await StockistVisit.findAll({
       where: { user_id: userId, date: queryDate },
-      include: Stockist ? [{ model: Stockist, as: 'Stockist', attributes: ['id', 'name', 'firm_name', 'address', 'latitude', 'longitude'] }] : [],
+      include: Stockist ? [{ model: Stockist, as: stockAlias, attributes: ['id', 'firm_name', 'registered_business_name', 'registered_office_address', 'latitude', 'longitude'], required: false }] : [],
       order: [['created_at', 'ASC']]
     }).catch(() => []) : [];
 
@@ -1234,57 +1250,66 @@ const getUserDayTimeline = async (req, res) => {
       t1: startTime,
       lat: startCoord[0],
       lng: startCoord[1],
-      place: `${hqName} HQ`,
-      note: attendance?.first_punch_in ? 'Attendance punched · inside HQ geo-fence' : 'First location fix'
+      place: track.length > 0 ? 'Start Point' : `${hqName}`,
+      note: attendance?.first_punch_in ? 'Attendance punched' : 'First location fix'
     });
 
     // Integrate Visits as Stops
     const allVisits = [
-      ...doctorVisits.map(v => ({
-        type: 'doctor',
-        id: v.id,
-        name: v.DoctorInfo?.name ? `Dr. ${v.DoctorInfo.name.replace(/^Dr\.?\s*/i, '')}` : 'Doctor Visit',
-        place: v.DoctorInfo?.clinic_name || v.DoctorInfo?.clinic_address || 'Clinic',
-        lat: v.latitude ? Number(v.latitude) : (v.DoctorInfo?.latitude ? Number(v.DoctorInfo.latitude) : null),
-        lng: v.longitude ? Number(v.longitude) : (v.DoctorInfo?.longitude ? Number(v.DoctorInfo.longitude) : null),
-        origLat: v.DoctorInfo?.latitude ? Number(v.DoctorInfo.latitude) : null,
-        origLng: v.DoctorInfo?.longitude ? Number(v.DoctorInfo.longitude) : null,
-        created_at: v.created_at,
-        notes: v.notes,
-        products: v.products_detailed ? (Array.isArray(v.products_detailed) ? v.products_detailed.map(p => p.name || p.product_name).join(', ') : 'Product Presentation') : 'GlucksCare Portfolio',
-        samples: v.gifts_given ? (Array.isArray(v.gifts_given) ? v.gifts_given.length : 1) : 0,
-        pob: v.notes && /pob/i.test(v.notes) ? v.notes : '₹3,500'
-      })),
-      ...chemistVisits.map(v => ({
-        type: 'chemist',
-        id: v.id,
-        name: v.Chemist?.shop_name || v.Chemist?.name || 'Chemist Visit',
-        place: v.Chemist?.address || 'Pharmacy Store',
-        lat: v.latitude ? Number(v.latitude) : (v.Chemist?.latitude ? Number(v.Chemist.latitude) : null),
-        lng: v.longitude ? Number(v.longitude) : (v.Chemist?.longitude ? Number(v.Chemist.longitude) : null),
-        origLat: v.Chemist?.latitude ? Number(v.Chemist.latitude) : null,
-        origLng: v.Chemist?.longitude ? Number(v.Chemist.longitude) : null,
-        created_at: v.created_at,
-        notes: v.notes,
-        products: 'Order booking & stock check',
-        samples: 0,
-        pob: '₹5,200'
-      })),
-      ...stockistVisits.map(v => ({
-        type: 'stockist',
-        id: v.id,
-        name: v.Stockist?.firm_name || v.Stockist?.name || 'Stockist Visit',
-        place: v.Stockist?.address || 'Stockist Office',
-        lat: v.latitude ? Number(v.latitude) : (v.Stockist?.latitude ? Number(v.Stockist.latitude) : null),
-        lng: v.longitude ? Number(v.longitude) : (v.Stockist?.longitude ? Number(v.Stockist.longitude) : null),
-        origLat: v.Stockist?.latitude ? Number(v.Stockist.latitude) : null,
-        origLng: v.Stockist?.longitude ? Number(v.Stockist.longitude) : null,
-        created_at: v.created_at,
-        notes: v.notes,
-        products: 'Payment collection & inventory review',
-        samples: 0,
-        pob: '₹18,000'
-      }))
+      ...doctorVisits.map(v => {
+        const doc = v[docAlias] || v.DoctorInfo || v.Doctor;
+        return {
+          type: 'doctor',
+          id: v.id,
+          name: doc?.name ? `Dr. ${doc.name.replace(/^Dr\.?\s*/i, '')}` : 'Doctor Visit',
+          place: doc?.clinic_name || doc?.clinic_address || 'Clinic',
+          lat: v.latitude ? Number(v.latitude) : (doc?.latitude ? Number(doc.latitude) : null),
+          lng: v.longitude ? Number(v.longitude) : (doc?.longitude ? Number(doc.longitude) : null),
+          origLat: doc?.latitude ? Number(doc.latitude) : null,
+          origLng: doc?.longitude ? Number(doc.longitude) : null,
+          created_at: v.created_at,
+          notes: v.notes,
+          products: v.products_detailed ? (Array.isArray(v.products_detailed) ? v.products_detailed.map(p => p.name || p.product_name).filter(Boolean).join(', ') || 'Product Presentation' : 'Product Presentation') : 'Product Portfolio',
+          samples: v.gifts_given ? (Array.isArray(v.gifts_given) ? v.gifts_given.length : 1) : 0,
+          pob: v.notes && /pob/i.test(v.notes) ? v.notes : '—'
+        };
+      }),
+      ...chemistVisits.map(v => {
+        const chem = v[chemAlias] || v.Chemist;
+        return {
+          type: 'chemist',
+          id: v.id,
+          name: chem?.firm_name || chem?.contact_person_name || 'Chemist Visit',
+          place: chem?.address || 'Pharmacy Store',
+          lat: v.latitude ? Number(v.latitude) : (chem?.latitude ? Number(chem.latitude) : null),
+          lng: v.longitude ? Number(v.longitude) : (chem?.longitude ? Number(chem.longitude) : null),
+          origLat: chem?.latitude ? Number(chem.latitude) : null,
+          origLng: chem?.longitude ? Number(chem.longitude) : null,
+          created_at: v.created_at,
+          notes: v.notes,
+          products: 'Order booking & stock check',
+          samples: 0,
+          pob: v.notes && /pob/i.test(v.notes) ? v.notes : '—'
+        };
+      }),
+      ...stockistVisits.map(v => {
+        const stock = v[stockAlias] || v.Stockist;
+        return {
+          type: 'stockist',
+          id: v.id,
+          name: stock?.firm_name || stock?.registered_business_name || 'Stockist Visit',
+          place: stock?.registered_office_address || 'Stockist Office',
+          lat: v.latitude ? Number(v.latitude) : (stock?.latitude ? Number(stock.latitude) : null),
+          lng: v.longitude ? Number(v.longitude) : (stock?.longitude ? Number(stock.longitude) : null),
+          origLat: stock?.latitude ? Number(stock.latitude) : null,
+          origLng: stock?.longitude ? Number(stock.longitude) : null,
+          created_at: v.created_at,
+          notes: v.notes,
+          products: 'Payment collection & inventory review',
+          samples: 0,
+          pob: v.notes && /pob/i.test(v.notes) ? v.notes : '—'
+        };
+      })
     ].sort((a, b) => new Date(a.created_at) - new Date(b.created_at));
 
     let prevCoord = startCoord;
@@ -1419,15 +1444,16 @@ const getUserDayTimeline = async (req, res) => {
       achieved: allVisits.length
     };
 
-    res.json({
-      success: true,
+    const payload = {
       user: {
         id: user.id,
         n: user.name,
+        name: user.name,
         d: user.role || 'MSR',
+        role: user.role || 'MSR',
         hq: hqName,
         mgr: 'HQ Manager',
-        s: 'moving',
+        s: track.length > 0 || allVisits.length > 0 ? 'visiting' : 'offline',
         lat: prevCoord[0],
         lng: prevCoord[1],
         km: Number(totalKm.toFixed(1)),
@@ -1435,16 +1461,23 @@ const getUserDayTimeline = async (req, res) => {
         dcr: `${allVisits.length} / ${Math.max(allVisits.length, 6)}`,
         batt: track.length > 0 ? track[track.length - 1].batt : 85,
         net: track.length > 0 ? track[track.length - 1].net : '4G',
-        gps: true,
+        gps: track.length > 0,
         dev: 'Registered Device'
       },
       date: queryDate,
       segs,
-      track: track.length > 0 ? track : [
-        { t: startTime, lat: hqLat, lng: hqLng, spd: 0, acc: 10, batt: 90, net: '4G' },
-        { t: endTime, lat: hqLat, lng: hqLng, spd: 0, acc: 10, batt: 70, net: '4G' }
-      ],
+      track: track.length > 0 ? track : (
+        segs.some(s => s.lat && s.lng)
+          ? [{ t: startTime, lat: startCoord[0], lng: startCoord[1], spd: 0, acc: 10, batt: 85, net: '4G' }]
+          : []
+      ),
       roll
+    };
+
+    res.json({
+      success: true,
+      ...payload,
+      data: payload
     });
 
   } catch (error) {

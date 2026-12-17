@@ -304,6 +304,45 @@ async function ensureTenantSyncSchema(sequelize) {
         CREATE INDEX IF NOT EXISTS idx_order_items_product_id ON order_items (product_id);
       `).catch(() => {});
     } catch (ordErr) {}
+
+    // Ensure user_activity_logs has extended software/error logging columns
+    try {
+      await sequelize.query(`
+        CREATE TABLE IF NOT EXISTS user_activity_logs (
+          id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+          user_id UUID REFERENCES users(id) ON DELETE SET NULL,
+          email VARCHAR(255),
+          action VARCHAR(255) NOT NULL,
+          ip_address VARCHAR(255),
+          user_agent TEXT,
+          device_id VARCHAR(255),
+          level VARCHAR(20) NOT NULL DEFAULT 'INFO',
+          category VARCHAR(50) NOT NULL DEFAULT 'AUTH',
+          module VARCHAR(80),
+          method VARCHAR(15),
+          endpoint VARCHAR(500),
+          status_code INTEGER,
+          duration_ms INTEGER,
+          message TEXT,
+          details JSONB,
+          created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+          updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+        );
+        ALTER TABLE user_activity_logs ADD COLUMN IF NOT EXISTS level VARCHAR(20) NOT NULL DEFAULT 'INFO';
+        ALTER TABLE user_activity_logs ADD COLUMN IF NOT EXISTS category VARCHAR(50) NOT NULL DEFAULT 'AUTH';
+        ALTER TABLE user_activity_logs ADD COLUMN IF NOT EXISTS module VARCHAR(80);
+        ALTER TABLE user_activity_logs ADD COLUMN IF NOT EXISTS method VARCHAR(15);
+        ALTER TABLE user_activity_logs ADD COLUMN IF NOT EXISTS endpoint VARCHAR(500);
+        ALTER TABLE user_activity_logs ADD COLUMN IF NOT EXISTS status_code INTEGER;
+        ALTER TABLE user_activity_logs ADD COLUMN IF NOT EXISTS duration_ms INTEGER;
+        ALTER TABLE user_activity_logs ADD COLUMN IF NOT EXISTS message TEXT;
+        CREATE INDEX IF NOT EXISTS idx_ual_created_at ON user_activity_logs (created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_ual_level ON user_activity_logs (level);
+        CREATE INDEX IF NOT EXISTS idx_ual_category ON user_activity_logs (category);
+        CREATE INDEX IF NOT EXISTS idx_ual_module ON user_activity_logs (module);
+        CREATE INDEX IF NOT EXISTS idx_ual_status_code ON user_activity_logs (status_code);
+      `).catch(() => {});
+    } catch (ualErr) {}
   } catch (err) {
     console.warn('⚠️ [ensureTenantSyncSchema] Warning:', err.message);
   }
