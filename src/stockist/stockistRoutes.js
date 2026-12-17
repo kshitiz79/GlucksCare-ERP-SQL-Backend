@@ -15,6 +15,7 @@ const {
 } = require('./stockistController');
 
 const { uploadStockistDocuments, uploadStockistGeoImage } = require('./stockistImageController');
+const stockistVisitRoutes = require('../stockistVisit/stockistVisitRoutes');
 
 const { authMiddleware } = require('../middleware/authMiddleware');
 
@@ -47,6 +48,9 @@ router.get('/my-stockists', authMiddleware, getMyStockists);
 // POST filters for visited/unvisited in date range
 router.post('/visited-in-range', authMiddleware, getVisitedStockistsInRange);
 router.post('/unvisited-in-range', authMiddleware, getUnvisitedStockistsInRange);
+
+// Mount nested /api/stockists/visits/* routes BEFORE /:id
+router.use('/visits', stockistVisitRoutes);
 
 // GET stockist by ID
 router.get('/:id', authMiddleware, getStockistById);

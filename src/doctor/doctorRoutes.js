@@ -26,6 +26,7 @@ const {
 } = require('./doctorSyncController');
 
 const { uploadDoctorGeoImage } = require('./doctorImageController');
+const doctorVisitRoutes = require('../doctorVisit/doctorVisitRoutes');
 
 const { authMiddleware } = require('../middleware/authMiddleware');
 
@@ -73,6 +74,9 @@ router.put('/edit-requests/:id/approve', authMiddleware, approveDoctorEditReques
 
 // REJECT doctor edit request (Admin)
 router.put('/edit-requests/:id/reject', authMiddleware, rejectDoctorEditRequest);
+
+// Mount nested /api/doctors/visits/* routes BEFORE /:id
+router.use('/visits', doctorVisitRoutes);
 
 // GET doctor by ID
 router.get('/:id', authMiddleware, getDoctorById);

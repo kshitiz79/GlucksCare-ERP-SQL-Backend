@@ -7,6 +7,11 @@ const UserActivityLogService = require('./userActivityLogService');
 const getModels = (req) => req.db || (req.app && req.app.get('models')) || defaultDb;
 const getSequelize = (req) => req.tenantSequelize || (req.app && req.app.get('sequelize')) || defaultDb.sequelize;
 
+const LEGACY_ATTRIBUTES = [
+    'id', 'user_id', 'email', 'action', 'ip_address',
+    'user_agent', 'device_id', 'details', 'created_at', 'updated_at'
+];
+
 const isAllowedLogViewer = (user) => {
     if (!user || !user.role) return false;
     const r = String(user.role).trim().toLowerCase();
@@ -17,14 +22,15 @@ const getActivityLogs = async (req, res) => {
     try {
         const models = getModels(req);
         const { UserActivityLog, User } = models;
-        const sequelize = UserActivityLog?.sequelize || getSequelize(req);
-        await UserActivityLogService.ensureActivityLogSchema(sequelize);
         if (!isAllowedLogViewer(req.user)) {
             return res.status(403).json({
                 success: false,
                 msg: 'Access denied. Admin privileges required.'
             });
         }
+
+        const sequelize = UserActivityLog?.sequelize || getSequelize(req);
+        const hasExtendedCols = await UserActivityLogService.ensureActivityLogSchema(sequelize);
 
         const {
             search,
@@ -43,6 +49,52 @@ const getActivityLogs = async (req, res) => {
         const parsedLimit = Math.min(Math.max(parseInt(limit, 10) || 50, 1), 200);
         const parsedPage = Math.max(parseInt(page, 10) || 1, 1);
         const offset = (parsedPage - 1) * parsedLimit;
+
+        const hasUserAssoc = !!(User && UserActivityLog?.associations?.user);
+        const userInclude = hasUserAssoc ? [
+            {
+                model: User,
+                as: 'user',
+                attributes: ['id', 'name', 'email', 'employee_code', 'role'],
+                required: false
+            }
+        ] : [];
+
+        // If extended columns are unavailable in DB (e.g. restricted ALTER privileges), cleanly query legacy schema
+        if (!hasExtendedCols) {
+            const legacyWhere = {};
+            if (action && action !== 'all') legacyWhere.action = action;
+            if (search && search.trim()) {
+                const term = `%${search.trim()}%`;
+                legacyWhere[Op.or] = [
+                    { email: { [Op.iLike]: term } },
+                    { action: { [Op.iLike]: term } },
+                    { device_id: { [Op.iLike]: term } }
+                ];
+            }
+
+            const { count, rows: logs } = await UserActivityLog.findAndCountAll({
+                attributes: LEGACY_ATTRIBUTES,
+                where: legacyWhere,
+                limit: parsedLimit,
+                offset,
+                order: [['created_at', 'DESC']],
+                include: userInclude
+            });
+
+            return res.json({
+                success: true,
+                data: logs,
+                stats: { total: count, errors: 0, warnings: 0, auth: count, api: 0, frontendErrors: 0 },
+                filters: { modules: ['Auth'], actions: [] },
+                pagination: {
+                    total: count,
+                    page: parsedPage,
+                    limit: parsedLimit,
+                    totalPages: Math.max(Math.ceil(count / parsedLimit), 1)
+                }
+            });
+        }
 
         const andConditions = [];
 
@@ -76,7 +128,6 @@ const getActivityLogs = async (req, res) => {
             if (endDate) range[Op.lte] = new Date(`${endDate}T23:59:59.999Z`);
             andConditions.push({ created_at: range });
         }
-        const hasUserAssoc = !!(User && UserActivityLog?.associations?.user);
         if (search && search.trim()) {
             const term = `%${search.trim()}%`;
             const searchOr = [
@@ -91,9 +142,7 @@ const getActivityLogs = async (req, res) => {
             if (hasUserAssoc) {
                 searchOr.push({ '$user.name$': { [Op.iLike]: term } });
             }
-            andConditions.push({
-                [Op.or]: searchOr
-            });
+            andConditions.push({ [Op.or]: searchOr });
         }
 
         const where = andConditions.length ? { [Op.and]: andConditions } : {};
@@ -103,18 +152,10 @@ const getActivityLogs = async (req, res) => {
             limit: parsedLimit,
             offset,
             order: [['created_at', 'DESC']],
-            include: hasUserAssoc ? [
-                {
-                    model: User,
-                    as: 'user',
-                    attributes: ['id', 'name', 'email', 'employee_code', 'role'],
-                    required: false
-                }
-            ] : [],
+            include: userInclude,
             subQuery: false
         });
 
-        // Summary stats + available modules/actions (run cleanly in parallel)
         const [
             totalAll,
             errorsCount,
@@ -125,7 +166,7 @@ const getActivityLogs = async (req, res) => {
             moduleRows,
             actionRows
         ] = await Promise.all([
-            UserActivityLog.count().catch(() => 0),
+            UserActivityLog.count().catch(() => count),
             UserActivityLog.count({
                 where: {
                     [Op.or]: [
@@ -236,11 +277,12 @@ const reportClientError = async (req, res) => {
 const clearOldLogs = async (req, res) => {
     try {
         const { UserActivityLog } = getModels(req);
-        const sequelize = UserActivityLog?.sequelize || getSequelize(req);
-        await UserActivityLogService.ensureActivityLogSchema(sequelize);
         if (!isAllowedLogViewer(req.user)) {
             return res.status(403).json({ success: false, msg: 'Access denied' });
         }
+
+        const sequelize = UserActivityLog?.sequelize || getSequelize(req);
+        await UserActivityLogService.ensureActivityLogSchema(sequelize);
 
         const days = parseInt(req.query.days ?? '30', 10);
         let where = {};

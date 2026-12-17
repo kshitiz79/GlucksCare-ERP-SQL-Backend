@@ -15,6 +15,7 @@ const {
 } = require('./chemistController');
 
 const { uploadChemistGeoImage } = require('./chemistImageController');
+const chemistVisitRoutes = require('../chemistVisit/chemistVisitRoutes');
 
 const { authMiddleware } = require('../middleware/authMiddleware');
 
@@ -47,6 +48,9 @@ router.get('/my-chemists', authMiddleware, getMyChemists);
 // POST filters for visited/unvisited in date range
 router.post('/visited-in-range', authMiddleware, getVisitedChemistsInRange);
 router.post('/unvisited-in-range', authMiddleware, getUnvisitedChemistsInRange);
+
+// Mount nested /api/chemists/visits/* routes BEFORE /:id to prevent route collision
+router.use('/visits', chemistVisitRoutes);
 
 // GET chemist by ID
 router.get('/:id', authMiddleware, getChemistById);
