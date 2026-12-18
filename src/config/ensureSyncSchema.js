@@ -3,6 +3,95 @@
 
 // In-memory cache to guarantee DDL runs at most once per tenant DB per process
 const ensuredTenantDbs = new Set();
+const ensuredOrderDbs = new Map();
+
+/**
+ * Ensures `orders` and `order_items` tables exist in the given Sequelize database.
+ * Safe to call lazily from request handlers (cached per DB with in-flight deduplication).
+ */
+async function ensureOrderTables(sequelize, models = null) {
+  if (!sequelize) return;
+  const dbKey = sequelize.config?.database || 'default';
+  if (ensuredOrderDbs.has(dbKey)) {
+    return ensuredOrderDbs.get(dbKey);
+  }
+
+  const task = (async () => {
+    try {
+      await sequelize.query('CREATE EXTENSION IF NOT EXISTS "pgcrypto";').catch(() => {});
+
+      await sequelize.query(`
+        CREATE TABLE IF NOT EXISTS orders (
+          id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+          order_number VARCHAR(50) NOT NULL UNIQUE,
+          order_date DATE NOT NULL DEFAULT CURRENT_DATE,
+          user_id UUID NOT NULL,
+          user_name VARCHAR(255),
+          party_type VARCHAR(30) NOT NULL DEFAULT 'none',
+          party_id UUID,
+          party_name VARCHAR(255),
+          total_items INTEGER NOT NULL DEFAULT 0,
+          total_quantity INTEGER NOT NULL DEFAULT 0,
+          total_amount DECIMAL(15, 2) NOT NULL DEFAULT 0.00,
+          status VARCHAR(30) NOT NULL DEFAULT 'pending',
+          remarks TEXT,
+          created_by UUID,
+          updated_by UUID,
+          created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+          updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+        );
+      `);
+
+      await sequelize.query(`
+        CREATE TABLE IF NOT EXISTS order_items (
+          id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+          order_id UUID NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+          product_id UUID NOT NULL,
+          product_name VARCHAR(255) NOT NULL,
+          salt_name VARCHAR(255),
+          pack_size VARCHAR(100),
+          unit_name VARCHAR(100),
+          quantity INTEGER NOT NULL DEFAULT 1,
+          free_quantity INTEGER NOT NULL DEFAULT 0,
+          rate DECIMAL(12, 2) NOT NULL DEFAULT 0.00,
+          discount_percent DECIMAL(5, 2) NOT NULL DEFAULT 0.00,
+          line_total DECIMAL(15, 2) NOT NULL DEFAULT 0.00,
+          notes VARCHAR(255),
+          created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+          updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+        );
+      `);
+
+      for (const idxSql of [
+        'CREATE INDEX IF NOT EXISTS idx_orders_user_id ON orders (user_id);',
+        'CREATE INDEX IF NOT EXISTS idx_orders_date ON orders (order_date DESC);',
+        'CREATE INDEX IF NOT EXISTS idx_orders_status ON orders (status);',
+        'CREATE INDEX IF NOT EXISTS idx_orders_party ON orders (party_type, party_id);',
+        'CREATE INDEX IF NOT EXISTS idx_order_items_order_id ON order_items (order_id);',
+        'CREATE INDEX IF NOT EXISTS idx_order_items_product_id ON order_items (product_id);'
+      ]) {
+        await sequelize.query(idxSql).catch(() => {});
+      }
+    } catch (sqlErr) {
+      // Fallback to Sequelize model sync (does not require pgcrypto gen_random_uuid)
+      try {
+        if (models?.Order) await models.Order.sync();
+        if (models?.OrderItem) await models.OrderItem.sync();
+      } catch (syncErr) {
+        ensuredOrderDbs.delete(dbKey);
+        throw syncErr;
+      }
+    }
+  })();
+
+  ensuredOrderDbs.set(dbKey, task);
+  try {
+    await task;
+  } catch (err) {
+    ensuredOrderDbs.delete(dbKey);
+    throw err;
+  }
+}
 
 async function ensureTenantSyncSchema(sequelize) {
   if (!sequelize) return;
@@ -258,52 +347,10 @@ async function ensureTenantSyncSchema(sequelize) {
 
     // Ensure orders and order_items tables exist in tenant DB
     try {
-      await sequelize.query(`
-        CREATE TABLE IF NOT EXISTS orders (
-          id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-          order_number VARCHAR(50) NOT NULL UNIQUE,
-          order_date DATE NOT NULL DEFAULT CURRENT_DATE,
-          user_id UUID NOT NULL,
-          user_name VARCHAR(255),
-          party_type VARCHAR(30) NOT NULL DEFAULT 'none',
-          party_id UUID,
-          party_name VARCHAR(255),
-          total_items INTEGER NOT NULL DEFAULT 0,
-          total_quantity INTEGER NOT NULL DEFAULT 0,
-          total_amount DECIMAL(15, 2) NOT NULL DEFAULT 0.00,
-          status VARCHAR(30) NOT NULL DEFAULT 'pending',
-          remarks TEXT,
-          created_by UUID,
-          updated_by UUID,
-          created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
-          updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
-        );
-        CREATE INDEX IF NOT EXISTS idx_orders_user_id ON orders (user_id);
-        CREATE INDEX IF NOT EXISTS idx_orders_date ON orders (order_date DESC);
-        CREATE INDEX IF NOT EXISTS idx_orders_status ON orders (status);
-        CREATE INDEX IF NOT EXISTS idx_orders_party ON orders (party_type, party_id);
-
-        CREATE TABLE IF NOT EXISTS order_items (
-          id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-          order_id UUID NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
-          product_id UUID NOT NULL,
-          product_name VARCHAR(255) NOT NULL,
-          salt_name VARCHAR(255),
-          pack_size VARCHAR(100),
-          unit_name VARCHAR(100),
-          quantity INTEGER NOT NULL DEFAULT 1,
-          free_quantity INTEGER NOT NULL DEFAULT 0,
-          rate DECIMAL(12, 2) NOT NULL DEFAULT 0.00,
-          discount_percent DECIMAL(5, 2) NOT NULL DEFAULT 0.00,
-          line_total DECIMAL(15, 2) NOT NULL DEFAULT 0.00,
-          notes VARCHAR(255),
-          created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
-          updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
-        );
-        CREATE INDEX IF NOT EXISTS idx_order_items_order_id ON order_items (order_id);
-        CREATE INDEX IF NOT EXISTS idx_order_items_product_id ON order_items (product_id);
-      `).catch(() => {});
-    } catch (ordErr) {}
+      await ensureOrderTables(sequelize);
+    } catch (ordErr) {
+      console.warn('⚠️ [ensureTenantSyncSchema] Order tables setup warning:', ordErr.message);
+    }
 
     // Ensure user_activity_logs has extended software/error logging columns
     try {
@@ -343,11 +390,38 @@ async function ensureTenantSyncSchema(sequelize) {
         CREATE INDEX IF NOT EXISTS idx_ual_status_code ON user_activity_logs (status_code);
       `).catch(() => {});
     } catch (ualErr) {}
+
+    // Ensure high-speed indexes for Expenses, Visits, and Sales Target Hierarchy reporting pages
+    const perfIndexes = [
+      'CREATE INDEX IF NOT EXISTS idx_expenses_date ON expenses (date DESC);',
+      'CREATE INDEX IF NOT EXISTS idx_expenses_user_date ON expenses (user_id, date DESC);',
+      'CREATE INDEX IF NOT EXISTS idx_expenses_status ON expenses (status);',
+      'CREATE INDEX IF NOT EXISTS idx_doctor_visits_date_user ON doctor_visits (date, user_id, confirmed);',
+      'CREATE INDEX IF NOT EXISTS idx_chemist_visits_date_user ON chemist_visits (date, user_id, confirmed);',
+      'CREATE INDEX IF NOT EXISTS idx_stockist_visits_date_user ON stockist_visits (date, user_id, confirmed);',
+      'CREATE INDEX IF NOT EXISTS idx_invoice_tracking_date_status ON invoice_tracking (invoice_date, status, stockist_id);',
+      'CREATE INDEX IF NOT EXISTS idx_sales_targets_ho_year_month ON sales_targets (head_office_id, target_year, target_month);',
+      'CREATE INDEX IF NOT EXISTS idx_sales_targets_user_year_month ON sales_targets (user_id, target_year, target_month);',
+      'CREATE INDEX IF NOT EXISTS idx_user_managers_user_mgr ON user_managers (user_id, manager_id);',
+      'CREATE INDEX IF NOT EXISTS idx_user_managers_mgr_user ON user_managers (manager_id, user_id);',
+      'CREATE INDEX IF NOT EXISTS idx_user_head_offices_user_ho ON user_head_offices (user_id, head_office_id);',
+      'CREATE INDEX IF NOT EXISTS idx_user_head_offices_ho_user ON user_head_offices (head_office_id, user_id);',
+      'CREATE INDEX IF NOT EXISTS idx_stockists_ho_id ON stockists (head_office_id);',
+      'CREATE INDEX IF NOT EXISTS idx_location_pings_user_time ON location_pings (user_id, device_time_utc DESC);',
+      'CREATE INDEX IF NOT EXISTS idx_location_pings_dev_time ON location_pings (device_id, device_time_utc DESC);',
+      'CREATE INDEX IF NOT EXISTS idx_obt_user_time ON offline_bg_tracking (user_id, created_at_utc DESC);',
+      'CREATE INDEX IF NOT EXISTS idx_obt_dev_time ON offline_bg_tracking (device_id, created_at_utc DESC);',
+      'CREATE INDEX IF NOT EXISTS idx_user_devices_user_status ON user_devices (user_id, status);'
+    ];
+    for (const idxSql of perfIndexes) {
+      await sequelize.query(idxSql).catch(() => {});
+    }
   } catch (err) {
     console.warn('⚠️ [ensureTenantSyncSchema] Warning:', err.message);
   }
 }
 
 module.exports = {
-  ensureTenantSyncSchema
+  ensureTenantSyncSchema,
+  ensureOrderTables
 };

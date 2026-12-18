@@ -10,12 +10,18 @@ const {
   getMyTargets,
   updateTargetAchievement,
   getDashboardData,
-  getSalesTargetHierarchy
+  getSalesTargetHierarchy,
+  sendSalesTargetEmail,
+  sendSalesTargetWhatsApp
 } = require('./salesTargetController');
 const { authMiddleware } = require('../middleware/authMiddleware');
 
 // Dashboard data
 router.get('/dashboard', authMiddleware, getDashboardData);
+
+// Send Sales Target notifications (individual or full hierarchy)
+router.post('/send-email', authMiddleware, sendSalesTargetEmail);
+router.post('/send-whatsapp', authMiddleware, sendSalesTargetWhatsApp);
 
 // Get current user's targets
 router.get('/my-targets', authMiddleware, getMyTargets);

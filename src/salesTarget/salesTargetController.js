@@ -5,6 +5,24 @@ const getModels = (req) => req?.db || (req?.app && req?.app.get('models')) || de
 const getSequelize = (req) => req?.tenantSequelize || (req?.app && req?.app.get('sequelize')) || defaultDb.sequelize;
 
 /**
+ * Build sargable date range predicate on invoice_tracking.invoice_date so
+ * PostgreSQL can use idx_invoice_tracking_date_status instead of scanning all rows.
+ */
+const buildInvoiceDateCondition = (monthInt, yearInt, replacements) => {
+  const pad = (n) => String(n).padStart(2, '0');
+  if (monthInt) {
+    const nextYear = monthInt === 12 ? yearInt + 1 : yearInt;
+    const nextMonth = monthInt === 12 ? 1 : monthInt + 1;
+    replacements.invStart = `${yearInt}-${pad(monthInt)}-01`;
+    replacements.invNextStart = `${nextYear}-${pad(nextMonth)}-01`;
+  } else {
+    replacements.invStart = `${yearInt}-01-01`;
+    replacements.invNextStart = `${yearInt + 1}-01-01`;
+  }
+  return 'it.invoice_date >= :invStart AND it.invoice_date < :invNextStart';
+};
+
+/**
  * GET all sales targets (supports By Head Office and By User views)
  */
 const getAllSalesTargets = async (req, res) => {
@@ -63,26 +81,15 @@ const getAllSalesTargets = async (req, res) => {
             ORDER BY head_office_id, target_year, (user_id IS NULL) DESC, created_at DESC
           ) st ON st.head_office_id = ho.id AND st.target_year = :year`;
 
-      const invoiceJoin = monthInt
-        ? `LEFT JOIN (
+      const invoiceDateCond = buildInvoiceDateCondition(monthInt, yearInt, replacements);
+      const invoiceJoin = `LEFT JOIN (
             SELECT 
               s.head_office_id,
               SUM(GREATEST(0, COALESCE(it.taxable_amount, it.amount, 0) - COALESCE(it.discount_amount, 0))) as invoice_achieved_amount
             FROM invoice_tracking it
             JOIN stockists s ON it.stockist_id = s.id
             WHERE it.status != 'cancelled'
-              AND EXTRACT(MONTH FROM it.invoice_date)::int = :month
-              AND EXTRACT(YEAR FROM it.invoice_date)::int = :year
-            GROUP BY s.head_office_id
-          ) inv ON inv.head_office_id = ho.id`
-        : `LEFT JOIN (
-            SELECT 
-              s.head_office_id,
-              SUM(GREATEST(0, COALESCE(it.taxable_amount, it.amount, 0) - COALESCE(it.discount_amount, 0))) as invoice_achieved_amount
-            FROM invoice_tracking it
-            JOIN stockists s ON it.stockist_id = s.id
-            WHERE it.status != 'cancelled'
-              AND EXTRACT(YEAR FROM it.invoice_date)::int = :year
+              AND ${invoiceDateCond}
             GROUP BY s.head_office_id
           ) inv ON inv.head_office_id = ho.id`;
 
@@ -110,36 +117,37 @@ const getAllSalesTargets = async (req, res) => {
         ORDER BY ho.name ASC
       `;
 
-      const hoRows = await sequelize.query(hoQuery, {
-        replacements,
-        type: sequelize.QueryTypes.SELECT
-      });
-
-      // Fetch all assigned users for all active head offices
-      const userMappings = await sequelize.query(`
-        SELECT DISTINCT
-          uho.head_office_id,
-          u.id as user_id,
-          u.name,
-          u.employee_code,
-          u.role,
-          u.email
-        FROM user_head_offices uho
-        JOIN users u ON uho.user_id = u.id
-        WHERE u.is_active = true
-        UNION
-        SELECT DISTINCT
-          u.head_office_id,
-          u.id as user_id,
-          u.name,
-          u.employee_code,
-          u.role,
-          u.email
-        FROM users u
-        WHERE u.head_office_id IS NOT NULL AND u.is_active = true
-      `, {
-        type: sequelize.QueryTypes.SELECT
-      });
+      // Run HO query and active user-HO mapping query concurrently
+      const [hoRows, userMappings] = await Promise.all([
+        sequelize.query(hoQuery, {
+          replacements,
+          type: sequelize.QueryTypes.SELECT
+        }),
+        sequelize.query(`
+          SELECT DISTINCT
+            uho.head_office_id,
+            u.id as user_id,
+            u.name,
+            u.employee_code,
+            u.role,
+            u.email
+          FROM user_head_offices uho
+          JOIN users u ON uho.user_id = u.id
+          WHERE u.is_active = true
+          UNION
+          SELECT DISTINCT
+            u.head_office_id,
+            u.id as user_id,
+            u.name,
+            u.employee_code,
+            u.role,
+            u.email
+          FROM users u
+          WHERE u.head_office_id IS NOT NULL AND u.is_active = true
+        `, {
+          type: sequelize.QueryTypes.SELECT
+        })
+      ]);
 
       const hoUsersMap = {};
       userMappings.forEach(um => {
@@ -272,51 +280,6 @@ const getAllSalesTargets = async (req, res) => {
       ORDER BY u.name ASC
     `;
 
-    const activeUsers = await sequelize.query(usersQuery, {
-      replacements: userReplacements,
-      type: sequelize.QueryTypes.SELECT
-    });
-
-    // Fetch user head office assignments
-    const uhoRows = await sequelize.query(`
-      SELECT 
-        uho.user_id,
-        ho.id as head_office_id,
-        ho.name as head_office_name,
-        ho.state_id,
-        s.name as state_name
-      FROM user_head_offices uho
-      JOIN head_offices ho ON uho.head_office_id = ho.id
-      LEFT JOIN states s ON ho.state_id = s.id
-      WHERE ho.is_active = true
-      UNION
-      SELECT 
-        u.id as user_id,
-        ho.id as head_office_id,
-        ho.name as head_office_name,
-        ho.state_id,
-        s.name as state_name
-      FROM users u
-      JOIN head_offices ho ON u.head_office_id = ho.id
-      LEFT JOIN states s ON ho.state_id = s.id
-      WHERE u.head_office_id IS NOT NULL AND ho.is_active = true
-    `, {
-      type: sequelize.QueryTypes.SELECT
-    });
-
-    const userHoMap = {};
-    uhoRows.forEach(row => {
-      if (!userHoMap[row.user_id]) userHoMap[row.user_id] = [];
-      if (!userHoMap[row.user_id].some(h => h.head_office_id === row.head_office_id)) {
-        userHoMap[row.user_id].push({
-          headOfficeId: row.head_office_id,
-          headOfficeName: row.head_office_name,
-          stateId: row.state_id,
-          stateName: row.state_name
-        });
-      }
-    });
-
     // Fetch all head office targets for this period with live invoice billing deduction/achievement
     const targetJoin = monthInt
       ? `LEFT JOIN (
@@ -332,46 +295,99 @@ const getAllSalesTargets = async (req, res) => {
           ORDER BY head_office_id, target_year, (user_id IS NULL) DESC, created_at DESC
         ) st ON st.head_office_id = ho.id AND st.target_year = :year`;
 
-    const invoiceJoin = monthInt
-      ? `LEFT JOIN (
+    const userInvoiceDateCond = buildInvoiceDateCondition(monthInt, yearInt, userReplacements);
+    const invoiceJoin = `LEFT JOIN (
           SELECT 
             s.head_office_id,
             SUM(GREATEST(0, COALESCE(it.taxable_amount, it.amount, 0) - COALESCE(it.discount_amount, 0))) as invoice_achieved_amount
           FROM invoice_tracking it
           JOIN stockists s ON it.stockist_id = s.id
           WHERE it.status != 'cancelled'
-            AND EXTRACT(MONTH FROM it.invoice_date)::int = :month
-            AND EXTRACT(YEAR FROM it.invoice_date)::int = :year
-          GROUP BY s.head_office_id
-        ) inv ON inv.head_office_id = ho.id`
-      : `LEFT JOIN (
-          SELECT 
-            s.head_office_id,
-            SUM(GREATEST(0, COALESCE(it.taxable_amount, it.amount, 0) - COALESCE(it.discount_amount, 0))) as invoice_achieved_amount
-          FROM invoice_tracking it
-          JOIN stockists s ON it.stockist_id = s.id
-          WHERE it.status != 'cancelled'
-            AND EXTRACT(YEAR FROM it.invoice_date)::int = :year
+            AND ${userInvoiceDateCond}
           GROUP BY s.head_office_id
         ) inv ON inv.head_office_id = ho.id`;
 
-    const hoTargets = await sequelize.query(`
-      SELECT 
-        ho.id as head_office_id,
-        st.id,
-        st.id as target_id,
-        COALESCE(st.target_amount, 0) as target_amount,
-        COALESCE(inv.invoice_achieved_amount, st.achieved_amount, 0) as achieved_amount,
-        st.completion_deadline,
-        st.status,
-        st.notes
-      FROM head_offices ho
-      ${targetJoin}
-      ${invoiceJoin}
-      WHERE ho.is_active = true
-    `, {
-      replacements: userReplacements,
-      type: sequelize.QueryTypes.SELECT
+    // Run independent queries concurrently to minimize response latency
+    const [activeUsers, uhoRows, hoTargets, allHeadOffices, managerLinks] = await Promise.all([
+      sequelize.query(usersQuery, {
+        replacements: userReplacements,
+        type: sequelize.QueryTypes.SELECT
+      }),
+      sequelize.query(`
+        SELECT 
+          uho.user_id,
+          ho.id as head_office_id,
+          ho.name as head_office_name,
+          ho.state_id,
+          s.name as state_name
+        FROM user_head_offices uho
+        JOIN head_offices ho ON uho.head_office_id = ho.id
+        LEFT JOIN states s ON ho.state_id = s.id
+        WHERE ho.is_active = true
+        UNION
+        SELECT 
+          u.id as user_id,
+          ho.id as head_office_id,
+          ho.name as head_office_name,
+          ho.state_id,
+          s.name as state_name
+        FROM users u
+        JOIN head_offices ho ON u.head_office_id = ho.id
+        LEFT JOIN states s ON ho.state_id = s.id
+        WHERE u.head_office_id IS NOT NULL AND ho.is_active = true
+      `, {
+        type: sequelize.QueryTypes.SELECT
+      }),
+      sequelize.query(`
+        SELECT 
+          ho.id as head_office_id,
+          st.id,
+          st.id as target_id,
+          COALESCE(st.target_amount, 0) as target_amount,
+          COALESCE(inv.invoice_achieved_amount, st.achieved_amount, 0) as achieved_amount,
+          st.completion_deadline,
+          st.status,
+          st.notes
+        FROM head_offices ho
+        ${targetJoin}
+        ${invoiceJoin}
+        WHERE ho.is_active = true
+      `, {
+        replacements: userReplacements,
+        type: sequelize.QueryTypes.SELECT
+      }),
+      sequelize.query(`
+        SELECT id, name, state_id FROM head_offices WHERE is_active = true
+      `, {
+        type: sequelize.QueryTypes.SELECT
+      }),
+      sequelize.query(`
+        SELECT user_id, manager_id FROM user_managers
+      `, {
+        type: sequelize.QueryTypes.SELECT
+      }).catch(() => [])
+    ]);
+
+    const userToManagerIds = {};
+    const managerToSubIds = {};
+    managerLinks.forEach(({ user_id, manager_id }) => {
+      if (!userToManagerIds[user_id]) userToManagerIds[user_id] = [];
+      if (!userToManagerIds[user_id].includes(manager_id)) userToManagerIds[user_id].push(manager_id);
+      if (!managerToSubIds[manager_id]) managerToSubIds[manager_id] = [];
+      if (!managerToSubIds[manager_id].includes(user_id)) managerToSubIds[manager_id].push(user_id);
+    });
+
+    const userHoMap = {};
+    uhoRows.forEach(row => {
+      if (!userHoMap[row.user_id]) userHoMap[row.user_id] = [];
+      if (!userHoMap[row.user_id].some(h => h.headOfficeId === row.head_office_id)) {
+        userHoMap[row.user_id].push({
+          headOfficeId: row.head_office_id,
+          headOfficeName: row.head_office_name,
+          stateId: row.state_id,
+          stateName: row.state_name
+        });
+      }
     });
 
     const hoTargetMap = {};
@@ -387,13 +403,6 @@ const getAllSalesTargets = async (req, res) => {
     });
 
     const hoOverallPercentage = totalHoTargetSum > 0 ? Math.round((totalHoAchievedSum / totalHoTargetSum) * 100) : 0;
-
-    // Fetch all head offices with state mapping for hierarchy aggregation
-    const allHeadOffices = await sequelize.query(`
-      SELECT id, name, state_id FROM head_offices WHERE is_active = true
-    `, {
-      type: sequelize.QueryTypes.SELECT
-    });
 
     const transformedUserTargets = activeUsers.map(user => {
       const assignedHos = userHoMap[user.user_id] || [];
@@ -463,9 +472,13 @@ const getAllSalesTargets = async (req, res) => {
         targetStatus = teamPercentage >= 100 ? 'Completed' : 'Active';
       }
 
+      const mgrIds = userToManagerIds[user.user_id] || [];
       return {
         _id: primaryTargetId || user.user_id,
         targetId: primaryTargetId,
+        managerId: mgrIds[0] || null,
+        managerIds: mgrIds,
+        subordinateIds: managerToSubIds[user.user_id] || [],
         userId: {
           _id: user.user_id,
           id: user.user_id,
@@ -1133,34 +1146,6 @@ const getSalesTargetHierarchy = async (req, res) => {
     }
     if (monthInt) reps.month = monthInt;
 
-    const allUsers = await sequelize.query(`
-      SELECT 
-        u.id, u.name, u.employee_code, u.role, u.state_id, u.head_office_id,
-        s.name as state_name
-      FROM users u
-      LEFT JOIN states s ON u.state_id = s.id
-      ${userWhere}
-        AND u.role IN ('State Head','Area Manager','Zonal Manager','Manager','MSR','MR','User')
-      ORDER BY u.name ASC
-    `, { replacements: reps, type: sequelize.QueryTypes.SELECT });
-
-    // 2. Fetch manager relationships
-    const managerLinks = await sequelize.query(`
-      SELECT user_id, manager_id, manager_type FROM user_managers
-    `, { type: sequelize.QueryTypes.SELECT });
-
-    // user_id -> array of manager_ids
-    const userToManagers = {};
-    // manager_id -> array of user_ids (subordinates)
-    const managerToUsers = {};
-    managerLinks.forEach(({ user_id, manager_id }) => {
-      if (!userToManagers[user_id]) userToManagers[user_id] = [];
-      userToManagers[user_id].push(manager_id);
-      if (!managerToUsers[manager_id]) managerToUsers[manager_id] = [];
-      managerToUsers[manager_id].push(user_id);
-    });
-
-    // 3. Fetch all HO targets for the period
     const targetJoin = monthInt
       ? `LEFT JOIN (
           SELECT DISTINCT ON (head_office_id, target_month, target_year) *
@@ -1173,42 +1158,66 @@ const getSalesTargetHierarchy = async (req, res) => {
           ORDER BY head_office_id, target_year, (user_id IS NULL) DESC, created_at DESC
         ) st ON st.head_office_id = ho.id AND st.target_year = :year`;
 
-    const invoiceJoin = monthInt
-      ? `LEFT JOIN (
+    const hierInvoiceDateCond = buildInvoiceDateCondition(monthInt, yearInt, reps);
+    const invoiceJoin = `LEFT JOIN (
           SELECT s.head_office_id,
             SUM(GREATEST(0, COALESCE(it.taxable_amount, it.amount, 0) - COALESCE(it.discount_amount, 0))) as achieved
           FROM invoice_tracking it
           JOIN stockists s ON it.stockist_id = s.id
           WHERE it.status != 'cancelled'
-            AND EXTRACT(MONTH FROM it.invoice_date)::int = :month
-            AND EXTRACT(YEAR FROM it.invoice_date)::int = :year
-          GROUP BY s.head_office_id
-        ) inv ON inv.head_office_id = ho.id`
-      : `LEFT JOIN (
-          SELECT s.head_office_id,
-            SUM(GREATEST(0, COALESCE(it.taxable_amount, it.amount, 0) - COALESCE(it.discount_amount, 0))) as achieved
-          FROM invoice_tracking it
-          JOIN stockists s ON it.stockist_id = s.id
-          WHERE it.status != 'cancelled'
-            AND EXTRACT(YEAR FROM it.invoice_date)::int = :year
+            AND ${hierInvoiceDateCond}
           GROUP BY s.head_office_id
         ) inv ON inv.head_office_id = ho.id`;
 
-    const hoTargetRows = await sequelize.query(`
-      SELECT
-        ho.id as head_office_id,
-        ho.name as head_office_name,
-        ho.state_id,
-        COALESCE(st.target_amount, 0) as target_amount,
-        COALESCE(inv.achieved, st.achieved_amount, 0) as achieved_amount,
-        st.id as target_id,
-        st.status,
-        st.completion_deadline
-      FROM head_offices ho
-      ${targetJoin}
-      ${invoiceJoin}
-      WHERE ho.is_active = true
-    `, { replacements: reps, type: sequelize.QueryTypes.SELECT });
+    // Execute all 4 hierarchy queries concurrently
+    const [allUsers, managerLinks, hoTargetRows, uhoRows] = await Promise.all([
+      sequelize.query(`
+        SELECT 
+          u.id, u.name, u.employee_code, u.role, u.state_id, u.head_office_id,
+          s.name as state_name
+        FROM users u
+        LEFT JOIN states s ON u.state_id = s.id
+        ${userWhere}
+          AND u.role IN ('State Head','Area Manager','Zonal Manager','Manager','MSR','MR','User')
+        ORDER BY u.name ASC
+      `, { replacements: reps, type: sequelize.QueryTypes.SELECT }),
+      sequelize.query(`
+        SELECT user_id, manager_id, manager_type FROM user_managers
+      `, { type: sequelize.QueryTypes.SELECT }),
+      sequelize.query(`
+        SELECT
+          ho.id as head_office_id,
+          ho.name as head_office_name,
+          ho.state_id,
+          COALESCE(st.target_amount, 0) as target_amount,
+          COALESCE(inv.achieved, st.achieved_amount, 0) as achieved_amount,
+          st.id as target_id,
+          st.status,
+          st.completion_deadline
+        FROM head_offices ho
+        ${targetJoin}
+        ${invoiceJoin}
+        WHERE ho.is_active = true
+      `, { replacements: reps, type: sequelize.QueryTypes.SELECT }),
+      sequelize.query(`
+        SELECT uho.user_id, uho.head_office_id FROM user_head_offices uho
+        JOIN head_offices ho ON uho.head_office_id = ho.id WHERE ho.is_active = true
+        UNION
+        SELECT u.id as user_id, u.head_office_id
+        FROM users u WHERE u.head_office_id IS NOT NULL AND u.is_active = true
+      `, { type: sequelize.QueryTypes.SELECT })
+    ]);
+
+    // user_id -> array of manager_ids
+    const userToManagers = {};
+    // manager_id -> array of user_ids (subordinates)
+    const managerToUsers = {};
+    managerLinks.forEach(({ user_id, manager_id }) => {
+      if (!userToManagers[user_id]) userToManagers[user_id] = [];
+      userToManagers[user_id].push(manager_id);
+      if (!managerToUsers[manager_id]) managerToUsers[manager_id] = [];
+      managerToUsers[manager_id].push(user_id);
+    });
 
     // ho_id -> target info
     const hoTargetMap = {};
@@ -1225,15 +1234,6 @@ const getSalesTargetHierarchy = async (req, res) => {
         hasTarget: !!r.target_id && parseFloat(r.target_amount) > 0
       };
     });
-
-    // 4. Fetch user HO assignments
-    const uhoRows = await sequelize.query(`
-      SELECT uho.user_id, uho.head_office_id FROM user_head_offices uho
-      JOIN head_offices ho ON uho.head_office_id = ho.id WHERE ho.is_active = true
-      UNION
-      SELECT u.id as user_id, u.head_office_id
-      FROM users u WHERE u.head_office_id IS NOT NULL AND u.is_active = true
-    `, { type: sequelize.QueryTypes.SELECT });
 
     const userHoMap = {};
     uhoRows.forEach(r => {
@@ -1300,6 +1300,336 @@ const getSalesTargetHierarchy = async (req, res) => {
   }
 };
 
+const MONTH_NAMES = [
+  'January', 'February', 'March', 'April', 'May', 'June',
+  'July', 'August', 'September', 'October', 'November', 'December'
+];
+
+const fmtInr = (val) =>
+  new Intl.NumberFormat('en-IN', {
+    style: 'currency',
+    currency: 'INR',
+    maximumFractionDigits: 0
+  }).format(Number(val) || 0);
+
+const escapeHtml = (str) =>
+  String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+
+const extractHoText = (headOffices = [], fallbackState = '') => {
+  if (!Array.isArray(headOffices) || headOffices.length === 0) {
+    return fallbackState || 'N/A';
+  }
+  const names = headOffices.map(h => h.headOfficeName || h.name).filter(Boolean);
+  if (names.length === 0) return fallbackState || 'N/A';
+  if (names.length <= 3) return names.join(', ');
+  return `${names.slice(0, 3).join(', ')} (+${names.length - 3} more)`;
+};
+
+const flattenHierarchyChildren = (children = [], depth = 0, out = [], visited = new Set()) => {
+  if (!Array.isArray(children)) return out;
+  for (const child of children) {
+    const cid = child?.id || child?._id;
+    if (cid && visited.has(cid)) continue;
+    if (cid) visited.add(cid);
+    const tgt = Number(child?.targetAmount || 0);
+    const ach = Number(child?.achievedAmount || 0);
+    const pct = child?.achievementPercentage ?? (tgt > 0 ? Math.round((ach / tgt) * 100) : 0);
+    out.push({
+      id: cid,
+      depth,
+      name: (child?.name || 'Team Member').trim(),
+      employeeCode: child?.employeeCode || '',
+      role: child?.role || 'User',
+      hqText: extractHoText(child?.headOffices, child?.stateName),
+      targetAmount: tgt,
+      achievedAmount: ach,
+      achievementPercentage: pct,
+      status: child?.status || (tgt > 0 ? (pct >= 100 ? 'Completed' : 'Active') : 'Not Set'),
+      deadlineLabel: child?.completionDeadline ? new Date(child.completionDeadline).toLocaleDateString('en-IN') : '—'
+    });
+    if (Array.isArray(child?.children) && child.children.length > 0) {
+      flattenHierarchyChildren(child.children, depth + 1, out, visited);
+    }
+  }
+  return out;
+};
+
+/**
+ * Shared context builder for sending Sales Target Email / WhatsApp notifications.
+ */
+const buildTargetNotificationContext = async (sequelize, body = {}) => {
+  const { userId, targetMonth, targetYear, node = {} } = body;
+  const resolvedUserId = userId || node?.id || node?._id;
+  if (!resolvedUserId) {
+    throw new Error('userId is required');
+  }
+
+  const [userRow] = await sequelize.query(
+    `SELECT id, name, email, mobile_number, employee_code, role FROM users WHERE id = :userId LIMIT 1`,
+    { replacements: { userId: resolvedUserId }, type: sequelize.QueryTypes.SELECT }
+  );
+
+  if (!userRow) {
+    throw new Error('Employee not found');
+  }
+
+  const monthNum = parseInt(node?.targetMonth || targetMonth, 10);
+  const yearNum = parseInt(node?.targetYear || targetYear, 10) || new Date().getFullYear();
+  const periodLabel = monthNum >= 1 && monthNum <= 12
+    ? `${MONTH_NAMES[monthNum - 1]} ${yearNum}`
+    : `${yearNum} (Full Year)`;
+
+  const targetAmount = Number(node?.targetAmount || 0);
+  const achievedAmount = Number(node?.achievedAmount || 0);
+  const achievementPercentage = node?.achievementPercentage ?? (targetAmount > 0 ? Math.round((achievedAmount / targetAmount) * 100) : 0);
+  const status = node?.status || (targetAmount > 0 ? (achievementPercentage >= 100 ? 'Completed' : 'Active') : 'Not Set');
+  const deadlineLabel = node?.completionDeadline ? new Date(node.completionDeadline).toLocaleDateString('en-IN') : 'Not Set';
+  const hqSummary = extractHoText(node?.headOffices, node?.stateName);
+
+  const visited = new Set([resolvedUserId]);
+  const teamRows = flattenHierarchyChildren(node?.children || [], 0, [], visited);
+  const isTeamLead = teamRows.length > 0;
+  const isStateRole = (userRow.role || '').toLowerCase().includes('state');
+  const scopeLabel = isTeamLead
+    ? `${periodLabel} | ${isStateRole ? 'State' : 'Team'} Target (${teamRows.length} Member${teamRows.length > 1 ? 's' : ''})`
+    : `${periodLabel} | Individual Target`;
+
+  // WhatsApp 6-variable payload (single-line sanitized strings)
+  let detailsVar = `Own HQs: ${hqSummary} | Code: ${userRow.employee_code || 'N/A'}`;
+  if (isTeamLead) {
+    const items = [];
+    let currentLen = 0;
+    for (let i = 0; i < teamRows.length; i++) {
+      const m = teamRows[i];
+      const entry = `${i + 1}. ${m.name} (${m.role}): Tgt ${fmtInr(m.targetAmount)} / Ach ${fmtInr(m.achievedAmount)} (${m.achievementPercentage}%)`;
+      const sepLen = items.length > 0 ? 3 : 0;
+      if (currentLen + sepLen + entry.length > 900) {
+        const remaining = teamRows.length - i;
+        items.push(`+${remaining} more member${remaining > 1 ? 's' : ''}`);
+        break;
+      }
+      items.push(entry);
+      currentLen += sepLen + entry.length;
+    }
+    detailsVar = items.join(' | ');
+  }
+
+  const bodyVariables = [
+    `${userRow.name} (${userRow.role || node?.role || 'Team Member'})`,
+    scopeLabel,
+    hqSummary,
+    `Target: ${fmtInr(targetAmount)} | Achieved: ${fmtInr(achievedAmount)} (${achievementPercentage}%)`,
+    `${deadlineLabel} | Status: ${status}`,
+    detailsVar
+  ];
+
+  // Rich HTML email
+  const teamTableHtml = isTeamLead
+    ? `
+      <h3 style="margin:24px 0 10px;font-size:15px;color:#111827;">Team Hierarchy Breakdown (${teamRows.length} Employees)</h3>
+      <table style="width:100%;border-collapse:collapse;font-size:12px;border:1px solid #e5e7eb;">
+        <thead>
+          <tr style="background:#f3f4f6;color:#374151;text-align:left;">
+            <th style="padding:8px 10px;border-bottom:1px solid #e5e7eb;">Employee</th>
+            <th style="padding:8px 10px;border-bottom:1px solid #e5e7eb;">Role</th>
+            <th style="padding:8px 10px;border-bottom:1px solid #e5e7eb;">HQ(s)</th>
+            <th style="padding:8px 10px;border-bottom:1px solid #e5e7eb;text-align:right;">Target</th>
+            <th style="padding:8px 10px;border-bottom:1px solid #e5e7eb;text-align:right;">Achieved</th>
+            <th style="padding:8px 10px;border-bottom:1px solid #e5e7eb;text-align:right;">Progress</th>
+            <th style="padding:8px 10px;border-bottom:1px solid #e5e7eb;">Status</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${teamRows.map(m => {
+            const indentPx = m.depth * 14;
+            const prefix = m.depth > 0 ? '↳ ' : '';
+            return `
+              <tr style="border-bottom:1px solid #f3f4f6;">
+                <td style="padding:8px 10px;padding-left:${10 + indentPx}px;font-weight:600;color:#111827;">
+                  ${prefix}${escapeHtml(m.name)}${m.employeeCode ? ` <span style="color:#6b7280;font-weight:400;">(${escapeHtml(m.employeeCode)})</span>` : ''}
+                </td>
+                <td style="padding:8px 10px;color:#4b5563;">${escapeHtml(m.role)}</td>
+                <td style="padding:8px 10px;color:#4b5563;">${escapeHtml(m.hqText)}</td>
+                <td style="padding:8px 10px;text-align:right;font-weight:600;">${escapeHtml(fmtInr(m.targetAmount))}</td>
+                <td style="padding:8px 10px;text-align:right;color:#047857;font-weight:600;">${escapeHtml(fmtInr(m.achievedAmount))}</td>
+                <td style="padding:8px 10px;text-align:right;">${m.achievementPercentage}%</td>
+                <td style="padding:8px 10px;">${escapeHtml(m.status)}</td>
+              </tr>
+            `;
+          }).join('')}
+        </tbody>
+      </table>
+    `
+    : '';
+
+  const html = `
+    <div style="font-family:Arial,Helvetica,sans-serif;max-width:720px;margin:0 auto;border:1px solid #e5e7eb;border-radius:10px;overflow:hidden;background:#ffffff;">
+      <div style="background:linear-gradient(135deg,#1e3a8a,#2563eb);padding:20px 24px;color:#ffffff;">
+        <h2 style="margin:0;font-size:18px;">Sales Target Summary — ${escapeHtml(periodLabel)}</h2>
+        <p style="margin:4px 0 0;font-size:13px;opacity:0.9;">${escapeHtml(userRow.name)} (${escapeHtml(userRow.role || 'Team Member')})${userRow.employee_code ? ` • Code: ${escapeHtml(userRow.employee_code)}` : ''}</p>
+      </div>
+      <div style="padding:20px 24px;color:#1f2937;">
+        <p style="margin:0 0 14px;font-size:13px;">Hello <strong>${escapeHtml(userRow.name)}</strong>,</p>
+        <p style="margin:0 0 16px;font-size:13px;">Here is your ${isTeamLead ? (isStateRole ? '<strong>State / Team Hierarchy</strong>' : '<strong>Team Hierarchy</strong>') : '<strong>Individual</strong>'} sales target report for <strong>${escapeHtml(periodLabel)}</strong>:</p>
+        <table style="width:100%;border-collapse:collapse;background:#f9fafb;border:1px solid #e5e7eb;border-radius:8px;font-size:13px;">
+          <tr>
+            <td style="padding:10px 14px;border-bottom:1px solid #e5e7eb;"><strong>Target Amount:</strong> ${escapeHtml(fmtInr(targetAmount))}</td>
+            <td style="padding:10px 14px;border-bottom:1px solid #e5e7eb;"><strong>Achieved Amount:</strong> <span style="color:#047857;font-weight:700;">${escapeHtml(fmtInr(achievedAmount))}</span></td>
+          </tr>
+          <tr>
+            <td style="padding:10px 14px;border-bottom:1px solid #e5e7eb;"><strong>Achievement %:</strong> ${achievementPercentage}%</td>
+            <td style="padding:10px 14px;border-bottom:1px solid #e5e7eb;"><strong>Status:</strong> ${escapeHtml(status)}</td>
+          </tr>
+          <tr>
+            <td style="padding:10px 14px;"><strong>Territory / HQ:</strong> ${escapeHtml(hqSummary)}</td>
+            <td style="padding:10px 14px;"><strong>Deadline:</strong> ${escapeHtml(deadlineLabel)}</td>
+          </tr>
+        </table>
+        ${teamTableHtml}
+        <p style="margin:20px 0 0;font-size:12px;color:#6b7280;">Please review and plan your field activities accordingly to achieve 100% target.</p>
+      </div>
+    </div>
+  `;
+
+  const textLines = [
+    `Sales Target Summary - ${scopeLabel}`,
+    `Employee: ${userRow.name} (${userRow.role || 'Team Member'})`,
+    `Territory / HQ: ${hqSummary}`,
+    `Target: ${fmtInr(targetAmount)} | Achieved: ${fmtInr(achievedAmount)} (${achievementPercentage}%)`,
+    `Deadline: ${deadlineLabel} | Status: ${status}`
+  ];
+  if (isTeamLead) {
+    textLines.push('', `Team Breakdown (${teamRows.length} Members):`);
+    teamRows.forEach((m, i) => {
+      textLines.push(`${i + 1}. ${m.name} (${m.role}) [${m.hqText}]: Target ${fmtInr(m.targetAmount)} | Achieved ${fmtInr(m.achievedAmount)} (${m.achievementPercentage}%)`);
+    });
+  }
+
+  return {
+    user: userRow,
+    periodLabel,
+    scopeLabel,
+    isTeamLead,
+    teamCount: teamRows.length,
+    subject: `Sales Target Summary (${periodLabel}) - ${userRow.name}${isTeamLead ? ' & Team' : ''}`,
+    html,
+    text: textLines.join('\n'),
+    bodyVariables
+  };
+};
+
+/**
+ * POST /api/sales-targets/send-email
+ * Sends individual or full hierarchy sales target summary using configured SMTP.
+ */
+const sendSalesTargetEmail = async (req, res) => {
+  try {
+    const sequelize = getSequelize(req);
+    const models = getModels(req);
+    const EmailService = require('../services/email.service');
+
+    const ctx = await buildTargetNotificationContext(sequelize, req.body);
+    const recipientEmail = (req.body.email || ctx.user.email || '').trim();
+    if (!recipientEmail || !recipientEmail.includes('@')) {
+      return res.status(400).json({
+        success: false,
+        message: `Valid email address is missing for ${ctx.user.name}`
+      });
+    }
+
+    await EmailService.sendMail({
+      to: recipientEmail,
+      subject: ctx.subject,
+      text: ctx.text,
+      html: ctx.html,
+      models
+    });
+
+    return res.json({
+      success: true,
+      message: `Target summary email sent to ${ctx.user.name} (${recipientEmail})`,
+      data: {
+        email: recipientEmail,
+        teamCount: ctx.teamCount
+      }
+    });
+  } catch (error) {
+    console.error('Send sales target email error:', error);
+    return res.status(500).json({
+      success: false,
+      message: error.message || 'Failed to send sales target email'
+    });
+  }
+};
+
+/**
+ * POST /api/sales-targets/send-whatsapp
+ * Sends individual or full hierarchy sales target summary via configured WhatsApp API tool.
+ */
+const sendSalesTargetWhatsApp = async (req, res) => {
+  try {
+    const sequelize = getSequelize(req);
+    const { sendTemplateNotification, getSettings } = require('../services/whatsappService');
+
+    const ctx = await buildTargetNotificationContext(sequelize, req.body);
+    const recipientPhone = (req.body.mobileNumber || ctx.user.mobile_number || '').trim();
+    if (!recipientPhone) {
+      return res.status(400).json({
+        success: false,
+        message: `Mobile number is missing for ${ctx.user.name}`
+      });
+    }
+
+    const waSettings = getSettings();
+    const campaignName =
+      req.body.campaignName ||
+      waSettings?.salesTarget?.campaignName ||
+      process.env.WHATSAPP_SALES_TARGET_CAMPAIGN_NAME ||
+      'sales_target_summary';
+    const templateId =
+      req.body.templateId ||
+      waSettings?.salesTarget?.templateId ||
+      process.env.WHATSAPP_SALES_TARGET_TEMPLATE_ID ||
+      '';
+
+    if (!templateId && !campaignName) {
+      return res.status(400).json({
+        success: false,
+        message: 'Sales Target WhatsApp template is not configured. Configure it under WhatsApp -> Settings.'
+      });
+    }
+
+    const waResult = await sendTemplateNotification({
+      mobileNumber: recipientPhone,
+      customerName: ctx.user.name,
+      campaignName,
+      templateId,
+      bodyVariables: ctx.bodyVariables
+    });
+
+    return res.json({
+      success: true,
+      message: `Target summary sent on WhatsApp to ${ctx.user.name} (${waResult.phone})`,
+      data: {
+        phone: waResult.phone,
+        provider: waResult.provider,
+        teamCount: ctx.teamCount,
+        variablesSent: ctx.bodyVariables
+      }
+    });
+  } catch (error) {
+    console.error('Send sales target WhatsApp error:', error);
+    return res.status(error.message?.includes('not configured') ? 400 : 500).json({
+      success: false,
+      message: error.message || 'Failed to send sales target WhatsApp message'
+    });
+  }
+};
+
 module.exports = {
   getAllSalesTargets,
   getSalesTargetById,
@@ -1310,5 +1640,7 @@ module.exports = {
   getMyTargets,
   updateTargetAchievement,
   getDashboardData,
-  getSalesTargetHierarchy
+  getSalesTargetHierarchy,
+  sendSalesTargetEmail,
+  sendSalesTargetWhatsApp
 };

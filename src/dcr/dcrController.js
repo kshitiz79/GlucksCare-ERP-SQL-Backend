@@ -977,8 +977,156 @@ const getUserDcrById = async (req, res) => {
   }
 };
 
+// Fast SQL-aggregated Field Operations Summary for Admin FieldOperationsTabs
+const getFieldOperationsSummary = async (req, res) => {
+  try {
+    const models = req.db || req.app.get('models');
+    const sequelize = req.tenantSequelize || req.app.get('sequelize');
+    const { User, Holiday } = models;
+    const { startDate, endDate, range } = req.query;
+
+    const now = new Date();
+    const istOffsetMs = 5.5 * 60 * 60 * 1000;
+    const nowIST = new Date(now.getTime() + istOffsetMs);
+    const fmt = (d) => `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`;
+    const today = fmt(nowIST);
+
+    let filterStart = null;
+    let filterEnd = null;
+    const activeRange = range || (!startDate && !endDate ? 'today' : null);
+
+    if (startDate && endDate) {
+      filterStart = startDate;
+      filterEnd = endDate;
+    } else if (startDate) {
+      filterStart = startDate;
+      filterEnd = startDate;
+    } else if (activeRange === 'today') {
+      filterStart = today;
+      filterEnd = today;
+    } else if (activeRange === 'yesterday') {
+      const y = fmt(new Date(nowIST.getTime() - 86400000));
+      filterStart = y;
+      filterEnd = y;
+    } else if (activeRange === 'last7days') {
+      filterStart = fmt(new Date(nowIST.getTime() - 7 * 86400000));
+      filterEnd = today;
+    } else if (activeRange === 'thisweek' || activeRange === 'week') {
+      const dow = nowIST.getUTCDay();
+      const diff = nowIST.getUTCDate() - dow + (dow === 0 ? -6 : 1);
+      const mon = new Date(Date.UTC(nowIST.getUTCFullYear(), nowIST.getUTCMonth(), diff));
+      filterStart = fmt(mon);
+      filterEnd = today;
+    } else if (activeRange === 'last30days') {
+      filterStart = fmt(new Date(nowIST.getTime() - 30 * 86400000));
+      filterEnd = today;
+    } else if (activeRange === 'thismonth' || activeRange === 'month') {
+      filterStart = `${nowIST.getUTCFullYear()}-${String(nowIST.getUTCMonth() + 1).padStart(2, '0')}-01`;
+      filterEnd = today;
+    } else if (activeRange === 'lastmonth') {
+      const firstLast = new Date(Date.UTC(nowIST.getUTCFullYear(), nowIST.getUTCMonth() - 1, 1));
+      const lastLast = new Date(Date.UTC(nowIST.getUTCFullYear(), nowIST.getUTCMonth(), 0));
+      filterStart = fmt(firstLast);
+      filterEnd = fmt(lastLast);
+    }
+
+    const excludedRoles = new Set([
+      'super admin', 'admin', 'super_admin', 'superadmin',
+      'administrator', 'opps team', 'opps_team', 'accounts', 'logistics'
+    ]);
+
+    const dateClause = filterStart && filterEnd
+      ? 'WHERE date >= :filterStart AND date <= :filterEnd'
+      : '';
+    const replacements = filterStart && filterEnd ? { filterStart, filterEnd } : {};
+
+    const aggSql = `
+      SELECT 'doctor' AS type, user_id::text AS user_id, COUNT(*)::int AS total,
+             SUM(CASE WHEN confirmed = true THEN 1 ELSE 0 END)::int AS confirmed,
+             MIN(date)::text AS min_date
+      FROM doctor_visits ${dateClause}
+      GROUP BY user_id
+      UNION ALL
+      SELECT 'chemist' AS type, user_id::text AS user_id, COUNT(*)::int AS total,
+             SUM(CASE WHEN confirmed = true THEN 1 ELSE 0 END)::int AS confirmed,
+             MIN(date)::text AS min_date
+      FROM chemist_visits ${dateClause}
+      GROUP BY user_id
+      UNION ALL
+      SELECT 'stockist' AS type, user_id::text AS user_id, COUNT(*)::int AS total,
+             SUM(CASE WHEN confirmed = true THEN 1 ELSE 0 END)::int AS confirmed,
+             MIN(date)::text AS min_date
+      FROM stockist_visits ${dateClause}
+      GROUP BY user_id;
+    `;
+
+    const [users, holidays, aggRows] = await Promise.all([
+      User.findAll({
+        where: { is_active: true },
+        attributes: ['id', 'name', 'role', 'employee_code'],
+        order: [['name', 'ASC']],
+        raw: true
+      }),
+      Holiday ? Holiday.findAll({
+        where: { is_active: true },
+        attributes: ['id', 'date', 'is_active', 'is_optional', 'is_recurring', 'recurring_type'],
+        raw: true
+      }).catch(() => []) : [],
+      sequelize.query(aggSql, { replacements, type: sequelize.QueryTypes.SELECT })
+    ]);
+
+    const userMap = {};
+    users.forEach((u) => {
+      const roleNorm = String(u.role || '').trim().toLowerCase();
+      if (excludedRoles.has(roleNorm)) return;
+      const uid = String(u.id);
+      userMap[uid] = {
+        userId: uid,
+        userName: u.name || 'Unknown User',
+        role: u.role || '',
+        doctor: { total: 0, confirmed: 0 },
+        chemist: { total: 0, confirmed: 0 },
+        stockist: { total: 0, confirmed: 0 }
+      };
+    });
+
+    let minVisitDate = null;
+    aggRows.forEach((r) => {
+      const uid = String(r.user_id);
+      if (r.min_date && (!minVisitDate || r.min_date < minVisitDate)) {
+        minVisitDate = r.min_date;
+      }
+      if (!userMap[uid]) return; // skips inactive/excluded roles cleanly
+      if (r.type === 'doctor') {
+        userMap[uid].doctor = { total: Number(r.total) || 0, confirmed: Number(r.confirmed) || 0 };
+      } else if (r.type === 'chemist') {
+        userMap[uid].chemist = { total: Number(r.total) || 0, confirmed: Number(r.confirmed) || 0 };
+      } else if (r.type === 'stockist') {
+        userMap[uid].stockist = { total: Number(r.total) || 0, confirmed: Number(r.confirmed) || 0 };
+      }
+    });
+
+    return res.json({
+      success: true,
+      range: activeRange || 'custom',
+      startDate: filterStart,
+      endDate: filterEnd,
+      minVisitDate,
+      users: Object.values(userMap),
+      holidays
+    });
+  } catch (error) {
+    console.error('Get field operations summary error:', error);
+    res.status(500).json({
+      success: false,
+      message: error.message || 'Failed to fetch field operations summary'
+    });
+  }
+};
+
 module.exports = {
   getStateHeadMobileDcr,
   getUserWiseVisits,
-  getUserDcrById
+  getUserDcrById,
+  getFieldOperationsSummary
 };

@@ -6,18 +6,32 @@ const path = require('path');
 let cachedToken = null;
 
 const getSettings = () => {
-  const SETTINGS_FILE_PATH = path.join(__dirname, '../../whatsapp_settings.json');
+  const candidates = [
+    path.join(__dirname, '../../../whatsapp_settings.json'),
+    path.join(__dirname, '../../whatsapp_settings.json')
+  ];
   const DEFAULT_SETTINGS = {
     userCreation: {
       campaignName: 'welcome_message_sr',
       templateId: '2c807ad8-584c-477e-905a-46cece539244'
+    },
+    salesTarget: {
+      campaignName: 'sales_target_summary',
+      templateId: ''
     }
   };
 
   try {
-    if (fs.existsSync(SETTINGS_FILE_PATH)) {
-      const data = fs.readFileSync(SETTINGS_FILE_PATH, 'utf8');
-      return JSON.parse(data);
+    for (const filePath of candidates) {
+      if (fs.existsSync(filePath)) {
+        const data = fs.readFileSync(filePath, 'utf8');
+        const parsed = JSON.parse(data);
+        return {
+          ...DEFAULT_SETTINGS,
+          ...parsed,
+          salesTarget: parsed?.salesTarget || DEFAULT_SETTINGS.salesTarget
+        };
+      }
     }
   } catch (err) {
     console.error('[WhatsApp Service] Error reading settings file:', err);
@@ -117,6 +131,189 @@ const sendWelcomeMessage = async (mobileNumber) => {
   }
 };
 
+const normalizePhone = (mobileNumber, defaultCountryCode = '91') => {
+  if (!mobileNumber) return '';
+  let phone = String(mobileNumber).replace(/\D/g, '');
+  if (!phone) return '';
+  if (phone.length === 10) {
+    phone = `${defaultCountryCode}${phone}`;
+  } else if (phone.length === 11 && phone.startsWith('0')) {
+    phone = `${defaultCountryCode}${phone.slice(1)}`;
+  }
+  return phone;
+};
+
+/**
+ * Sanitize a template body variable so Meta / RBSH never rejects newlines, tabs, or excessive spaces.
+ */
+const sanitizeTemplateParam = (val, maxLen = 1000) => {
+  const str = String(val ?? '')
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/ {4,}/g, '   ')
+    .trim();
+  if (!str) return '-';
+  return str.length > maxLen ? `${str.slice(0, maxLen - 3)}...` : str;
+};
+
+/**
+ * Sends a parameterized template message via RBSH WhatsApp Tool API (with campaign & Meta fallback).
+ */
+const sendTemplateNotification = async ({
+  mobileNumber,
+  customerName = 'Team Member',
+  campaignName,
+  templateId,
+  bodyVariables = [],
+  language = 'en_US'
+}) => {
+  const phone = normalizePhone(mobileNumber);
+  if (!phone) {
+    throw new Error('Recipient mobile number is missing or invalid');
+  }
+
+  const cleanCampaignName = (campaignName || '').trim();
+  const cleanTemplateId = (templateId || '').trim();
+  if (!cleanTemplateId && !cleanCampaignName) {
+    throw new Error('WhatsApp template is not configured. Please upload the Sales Target template in your WhatsApp tool and configure it under WhatsApp -> Settings.');
+  }
+
+  const sanitizedVars = bodyVariables.map((v) => sanitizeTemplateParam(v));
+  const url = process.env.WHATSAPP_API_URL || 'https://app.aoneix.com';
+  const token = await ensureToken();
+  const headers = {
+    'Content-Type': 'application/json',
+    'Authorization': `Bearer ${token}`
+  };
+
+  // 1. Resolve customerId on RBSH SaaS
+  let customerId = null;
+  try {
+    const custRes = await fetch(`${url}/customers/find-or-create`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ mobileNumber: phone, firstName: customerName || 'Team Member' })
+    });
+    const custJson = await custRes.json().catch(() => ({}));
+    const custData = custJson?.data || custJson;
+    customerId = custData?.customerId || custData?.id || custJson?.customerId || custJson?.id || null;
+  } catch (err) {
+    console.warn('[WhatsApp Template] find-or-create customer failed:', err.message);
+  }
+
+  // 2. Resolve templateId by campaignName if only campaignName was provided
+  let resolvedTplId = cleanTemplateId;
+  let resolvedLanguage = language;
+  if (!resolvedTplId && cleanCampaignName) {
+    try {
+      const tplRes = await fetch(`${url}/templates`, { headers });
+      const tplJson = await tplRes.json().catch(() => ({}));
+      const tplList = Array.isArray(tplJson)
+        ? tplJson
+        : (Array.isArray(tplJson?.content) ? tplJson.content : (Array.isArray(tplJson?.data?.content) ? tplJson.data.content : (Array.isArray(tplJson?.data) ? tplJson.data : [])));
+      const match = tplList.find(t => t.name === cleanCampaignName);
+      if (match) {
+        resolvedTplId = match.id;
+        if (match.language) resolvedLanguage = match.language;
+      }
+    } catch (err) {
+      console.warn('[WhatsApp Template] lookup templates failed:', err.message);
+    }
+  }
+
+  // 3. Try RBSH SaaS /templates/send (preferred when conversationId & templateId exist)
+  if (resolvedTplId && customerId) {
+    try {
+      const convRes = await fetch(`${url}/conversations/${customerId}`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({})
+      });
+      const convJson = await convRes.json().catch(() => ({}));
+      const convData = convJson?.data || convJson;
+      const conversationId = convData?.id || convData?.conversationId || convJson?.id || convJson?.conversationId;
+
+      if (conversationId) {
+        const sendRes = await fetch(`${url}/templates/send`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            templateId: resolvedTplId,
+            conversationId,
+            ...(sanitizedVars.length > 0 ? { bodyVariables: sanitizedVars } : {})
+          })
+        });
+        const sendJson = await sendRes.json().catch(() => ({}));
+        if (sendRes.ok && sendJson?.success !== false) {
+          return { success: true, provider: 'rbsh_template', phone, customerId, conversationId, response: sendJson };
+        }
+        console.warn('[WhatsApp Template] /templates/send returned non-ok, falling back to /api/campaigns:', sendJson);
+      }
+    } catch (err) {
+      console.warn('[WhatsApp Template] /templates/send error, falling back:', err.message);
+    }
+  }
+
+  // 4. Fallback: RBSH SaaS /api/campaigns with variables
+  if (resolvedTplId && customerId) {
+    const formattedVars = {};
+    sanitizedVars.forEach((val, idx) => {
+      formattedVars[String(idx + 1)] = { type: 'STATIC', value: val };
+    });
+
+    const campRes = await fetch(`${url}/api/campaigns`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        campaignName: cleanCampaignName || 'sales_target_summary',
+        templateId: resolvedTplId,
+        customerIds: [customerId],
+        variables: formattedVars
+      })
+    });
+    const campText = await campRes.text();
+    if (campRes.ok) {
+      let campJson = {};
+      try { campJson = JSON.parse(campText); } catch {}
+      if (campJson?.success !== false) {
+        return { success: true, provider: 'rbsh_campaign', phone, customerId, response: campJson || campText };
+      }
+    }
+    console.warn('[WhatsApp Template] /api/campaigns failed:', campRes.status, campText);
+  }
+
+  // 5. Final fallback: Direct Meta Graph API if WHATSAPP_PHONE_NUMBER_ID & WHATSAPP_ACCESS_TOKEN are present
+  const metaPhoneId = process.env.WHATSAPP_PHONE_NUMBER_ID;
+  const metaToken = process.env.WHATSAPP_ACCESS_TOKEN;
+  if (metaPhoneId && metaToken && cleanCampaignName) {
+    const metaBody = {
+      messaging_product: 'whatsapp',
+      to: phone,
+      type: 'template',
+      template: {
+        name: cleanCampaignName,
+        language: { code: resolvedLanguage || 'en_US' },
+        ...(sanitizedVars.length > 0
+          ? { components: [{ type: 'body', parameters: sanitizedVars.map((text) => ({ type: 'text', text })) }] }
+          : {})
+      }
+    };
+    const metaRes = await fetch(`https://graph.facebook.com/v19.0/${metaPhoneId}/messages`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${metaToken}` },
+      body: JSON.stringify(metaBody)
+    });
+    const metaJson = await metaRes.json().catch(() => ({}));
+    if (metaRes.ok && !metaJson.error) {
+      return { success: true, provider: 'meta_cloud_api', phone, response: metaJson };
+    }
+    throw new Error(metaJson?.error?.message || 'WhatsApp dispatch failed via RBSH and Meta API');
+  }
+
+  throw new Error('Failed to send WhatsApp template. Verify template name/ID in WhatsApp -> Settings and tool connection.');
+};
+
 module.exports = {
-  sendWelcomeMessage
+  sendWelcomeMessage,
+  sendTemplateNotification,
+  getSettings
 };

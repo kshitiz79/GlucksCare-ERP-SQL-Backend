@@ -499,6 +499,7 @@ const getAllUsers = async (req, res) => {
     const { rows: users, count: totalUsers } = await User.findAndCountAll({
       where: whereClause,
       include: includes,
+      distinct: true,
       limit,
       offset,
       order: [[actualSortBy, actualSortOrder]]

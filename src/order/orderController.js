@@ -1,6 +1,7 @@
 // src/order/orderController.js
 const { Op } = require('sequelize');
 const defaultDb = require('../config/database');
+const { ensureOrderTables } = require('../config/ensureSyncSchema');
 
 const getModels = (req) => req.db || (req.app && req.app.get('models')) || defaultDb;
 const getSequelize = (req) => req.tenantSequelize || (req.app && req.app.get('sequelize')) || defaultDb.sequelize;
@@ -86,6 +87,8 @@ const resolvePartyInfo = async (models, partyType, partyId, fallbackName) => {
 const getAllOrders = async (req, res) => {
   try {
     const models = getModels(req);
+    const sequelize = getSequelize(req);
+    await ensureOrderTables(sequelize, models);
     const { Order, OrderItem, User, Product, Salt, Unit, PackSize } = models;
     const { status, partyType, userId, startDate, endDate, search } = req.query;
 
@@ -171,6 +174,8 @@ const getAllOrders = async (req, res) => {
 const getOrderById = async (req, res) => {
   try {
     const models = getModels(req);
+    const sequelize = getSequelize(req);
+    await ensureOrderTables(sequelize, models);
     const { Order, OrderItem, User, Product } = models;
 
     const order = await Order.findByPk(req.params.id, {
@@ -203,6 +208,11 @@ const getOrderById = async (req, res) => {
 const createOrder = async (req, res) => {
   const models = getModels(req);
   const sequelize = getSequelize(req);
+  try {
+    await ensureOrderTables(sequelize, models);
+  } catch (schemaErr) {
+    return res.status(500).json({ success: false, message: schemaErr.message });
+  }
   const t = await sequelize.transaction();
 
   try {
@@ -343,6 +353,11 @@ const createOrder = async (req, res) => {
 const updateOrder = async (req, res) => {
   const models = getModels(req);
   const sequelize = getSequelize(req);
+  try {
+    await ensureOrderTables(sequelize, models);
+  } catch (schemaErr) {
+    return res.status(500).json({ success: false, message: schemaErr.message });
+  }
   const t = await sequelize.transaction();
 
   try {
@@ -480,6 +495,8 @@ const updateOrder = async (req, res) => {
 const updateOrderStatus = async (req, res) => {
   try {
     const models = getModels(req);
+    const sequelize = getSequelize(req);
+    await ensureOrderTables(sequelize, models);
     const { Order } = models;
     const { status, remarks } = req.body;
 
@@ -521,6 +538,8 @@ const updateOrderStatus = async (req, res) => {
 const deleteOrder = async (req, res) => {
   try {
     const models = getModels(req);
+    const sequelize = getSequelize(req);
+    await ensureOrderTables(sequelize, models);
     const { Order, OrderItem } = models;
 
     const order = await Order.findByPk(req.params.id);

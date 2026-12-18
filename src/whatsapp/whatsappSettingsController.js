@@ -12,6 +12,10 @@ const DEFAULT_SETTINGS = {
   invoiceTracking: {
     campaignName: 'welcome_message_sr',
     templateId: '2c807ad8-584c-477e-905a-46cece539244'
+  },
+  salesTarget: {
+    campaignName: 'sales_target_summary',
+    templateId: ''
   }
 };
 
@@ -27,7 +31,11 @@ const loadSettingsHelper = () => {
         parsed.invoiceTracking = parsed.forwardingNote;
         delete parsed.forwardingNote;
       }
-      return parsed;
+      return {
+        ...DEFAULT_SETTINGS,
+        ...parsed,
+        salesTarget: parsed?.salesTarget || DEFAULT_SETTINGS.salesTarget
+      };
     }
   } catch (err) {
     console.error('[WhatsApp Settings] Error reading settings file:', err);
@@ -61,7 +69,8 @@ const getSettings = async (req, res) => {
  */
 const saveSettings = async (req, res) => {
   try {
-    const { userCreation, invoiceTracking } = req.body;
+    const { userCreation, invoiceTracking, salesTarget } = req.body;
+    const existing = loadSettingsHelper();
 
     // Basic validation
     if (!userCreation || !invoiceTracking) {
@@ -93,6 +102,10 @@ const saveSettings = async (req, res) => {
       invoiceTracking: {
         campaignName: invoiceTracking.campaignName.trim(),
         templateId: invoiceTracking.templateId.trim()
+      },
+      salesTarget: {
+        campaignName: (salesTarget?.campaignName ?? existing?.salesTarget?.campaignName ?? 'sales_target_summary').trim(),
+        templateId: (salesTarget?.templateId ?? existing?.salesTarget?.templateId ?? '').trim()
       }
     };
 

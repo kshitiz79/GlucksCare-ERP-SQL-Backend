@@ -2483,11 +2483,11 @@ const getUserDailyDistances = async (req, res) => {
       });
     }
 
-    // 0. Fetch active device IDs for user first (fast indexed lookup)
+    // 0. Fetch active device IDs for user first (fast indexed UUID lookup)
     let devIds = [];
     try {
       const activeDevices = await sequelize.query(
-        "SELECT device_id, android_id FROM user_devices WHERE user_id::text = :userId AND status = 'ACTIVE'",
+        "SELECT device_id, android_id FROM user_devices WHERE user_id = :userId AND status = 'ACTIVE'",
         { replacements: { userId }, type: sequelize.QueryTypes.SELECT }
       );
       devIds = [...new Set(activeDevices.flatMap(d => [d.device_id, d.android_id]).filter(Boolean))];
@@ -2495,7 +2495,10 @@ const getUserDailyDistances = async (req, res) => {
       console.warn('[getUserDailyDistances] activeDevices lookup note:', devErr.message);
     }
 
-    // 1. Fetch from location_pings (fast indexed query on user_id, device_time_utc)
+    const startBoundObj = startDate ? new Date(startDate) : null;
+    const endBoundObj = endDate ? new Date(`${String(endDate).slice(0, 10)}T23:59:59.999Z`) : null;
+
+    // 1. Fetch from location_pings (index-friendly UUID lookup)
     let pingQuery = `
       SELECT 
         lp.latitude,
@@ -2503,31 +2506,21 @@ const getUserDailyDistances = async (req, res) => {
         lp.device_time_utc as timestamp,
         lp.accuracy_m as accuracy
       FROM location_pings lp
-      WHERE (lp.user_id::text = :userId ${devIds.length > 0 ? 'OR lp.device_id IN (:devIds)' : ''})
+      WHERE (lp.user_id = :userId ${devIds.length > 0 ? 'OR lp.device_id IN (:devIds)' : ''})
         AND lp.latitude IS NOT NULL AND lp.longitude IS NOT NULL
         AND lp.latitude != 0 AND lp.longitude != 0
     `;
     const pingReplacements = { userId, ...(devIds.length > 0 ? { devIds } : {}) };
-    if (startDate) {
+    if (startBoundObj) {
       pingQuery += ` AND lp.device_time_utc >= :startDate`;
-      pingReplacements.startDate = new Date(startDate);
+      pingReplacements.startDate = startBoundObj;
     }
-    if (endDate) {
+    if (endBoundObj) {
       pingQuery += ` AND lp.device_time_utc <= :endDate`;
-      pingReplacements.endDate = new Date(endDate);
+      pingReplacements.endDate = endBoundObj;
     }
 
-    let pingPoints = [];
-    try {
-      pingPoints = await sequelize.query(pingQuery, {
-        replacements: pingReplacements,
-        type: sequelize.QueryTypes.SELECT
-      });
-    } catch (e) {
-      console.warn('[getUserDailyDistances] location_pings query note:', e.message);
-    }
-
-    // 2. Fetch from offline_bg_tracking (fast indexed query without full table Cartesian join)
+    // 2. Fetch from offline_bg_tracking (index-friendly UUID lookup)
     let obtQuery = `
       SELECT 
         (obt.payload->>'latitude')::numeric as latitude,
@@ -2535,93 +2528,79 @@ const getUserDailyDistances = async (req, res) => {
         COALESCE((obt.payload->>'timestamp_utc')::timestamp with time zone, obt.created_at_utc) as timestamp,
         (obt.payload->>'accuracy')::numeric as accuracy
       FROM offline_bg_tracking obt
-      WHERE (obt.user_id::text = :userId ${devIds.length > 0 ? 'OR obt.device_id IN (:devIds)' : ''})
+      WHERE (obt.user_id = :userId ${devIds.length > 0 ? 'OR obt.device_id IN (:devIds)' : ''})
         AND obt.payload->>'latitude' IS NOT NULL 
         AND obt.payload->>'longitude' IS NOT NULL
         AND (obt.payload->>'latitude')::numeric != 0
         AND (obt.payload->>'longitude')::numeric != 0
     `;
     const obtReplacements = { userId, ...(devIds.length > 0 ? { devIds } : {}) };
-    if (startDate) {
-      const startObj = new Date(startDate);
-      const startBound = new Date(startObj.getTime() - 24 * 60 * 60 * 1000);
+    if (startBoundObj) {
       obtQuery += ` AND obt.created_at_utc >= :obtStartBound AND COALESCE((obt.payload->>'timestamp_utc')::timestamp with time zone, obt.created_at_utc) >= :startDate`;
-      obtReplacements.startDate = startObj;
-      obtReplacements.obtStartBound = startBound;
+      obtReplacements.startDate = startBoundObj;
+      obtReplacements.obtStartBound = new Date(startBoundObj.getTime() - 24 * 60 * 60 * 1000);
     }
-    if (endDate) {
-      const endObj = new Date(endDate);
-      const endBound = new Date(endObj.getTime() + 24 * 60 * 60 * 1000);
+    if (endBoundObj) {
       obtQuery += ` AND obt.created_at_utc <= :obtEndBound AND COALESCE((obt.payload->>'timestamp_utc')::timestamp with time zone, obt.created_at_utc) <= :endDate`;
-      obtReplacements.endDate = endObj;
-      obtReplacements.obtEndBound = endBound;
-    }
-
-    let obtPoints = [];
-    try {
-      obtPoints = await sequelize.query(obtQuery, {
-        replacements: obtReplacements,
-        type: sequelize.QueryTypes.SELECT
-      });
-    } catch (e) {
-      console.warn('[getUserDailyDistances] offline_bg_tracking query note:', e.message);
+      obtReplacements.endDate = endBoundObj;
+      obtReplacements.obtEndBound = new Date(endBoundObj.getTime() + 24 * 60 * 60 * 1000);
     }
 
     // 3. Fetch handshake points from tour_plan_days
-    let handshakePoints = [];
-    try {
-      let handshakeQuery = `
-        SELECT 
-          handshake_user_lat as latitude,
-          handshake_user_lng as longitude,
-          handshake_time as timestamp,
-          50 as accuracy
-        FROM tour_plan_days
-        WHERE handshake_verified_by_user_id::text = :userId
-          AND handshake_user_lat IS NOT NULL 
-          AND handshake_user_lng IS NOT NULL
-      `;
-      const handshakeReplacements = { userId };
-      if (startDate) {
-        handshakeQuery += ` AND handshake_time >= :startDate`;
-        handshakeReplacements.startDate = new Date(startDate);
-      }
-      if (endDate) {
-        handshakeQuery += ` AND handshake_time <= :endDate`;
-        handshakeReplacements.endDate = new Date(endDate);
-      }
-      handshakePoints = await sequelize.query(handshakeQuery, {
-        replacements: handshakeReplacements,
-        type: sequelize.QueryTypes.SELECT
-      });
-    } catch (e) {
-      // ignore if tour_plan_days is not present or populated
+    let handshakeQuery = `
+      SELECT 
+        handshake_user_lat as latitude,
+        handshake_user_lng as longitude,
+        handshake_time as timestamp,
+        50 as accuracy
+      FROM tour_plan_days
+      WHERE handshake_verified_by_user_id = :userId
+        AND handshake_user_lat IS NOT NULL 
+        AND handshake_user_lng IS NOT NULL
+    `;
+    const handshakeReplacements = { userId };
+    if (startBoundObj) {
+      handshakeQuery += ` AND handshake_time >= :startDate`;
+      handshakeReplacements.startDate = startBoundObj;
+    }
+    if (endBoundObj) {
+      handshakeQuery += ` AND handshake_time <= :endDate`;
+      handshakeReplacements.endDate = endBoundObj;
     }
 
-    // 4. Fetch visit check-in points as fallback
-    let visitPoints = [];
-    try {
-      const visitQuery = `
-        SELECT 
-          latitude,
-          longitude,
-          created_at as timestamp,
-          30 as accuracy
-        FROM (
-          SELECT user_id, latitude, longitude, created_at FROM doctor_visits WHERE user_id::text = :userId AND latitude IS NOT NULL
-          UNION ALL
-          SELECT user_id, latitude, longitude, created_at FROM chemist_visits WHERE user_id::text = :userId AND latitude IS NOT NULL
-          UNION ALL
-          SELECT user_id, latitude, longitude, created_at FROM stockist_visits WHERE user_id::text = :userId AND latitude IS NOT NULL
-        ) visits
-      `;
-      visitPoints = await sequelize.query(visitQuery, {
-        replacements: { userId },
-        type: sequelize.QueryTypes.SELECT
-      });
-    } catch (e) {
-      // ignore if visits tables query fails
+    // 4. Fetch visit check-in points as fallback (date-bounded & UUID-indexed)
+    let visitDateFilter = '';
+    const visitReplacements = { userId };
+    if (startBoundObj) {
+      visitDateFilter += ` AND created_at >= :startDate`;
+      visitReplacements.startDate = startBoundObj;
     }
+    if (endBoundObj) {
+      visitDateFilter += ` AND created_at <= :endDate`;
+      visitReplacements.endDate = endBoundObj;
+    }
+    const visitQuery = `
+      SELECT latitude, longitude, created_at as timestamp, 30 as accuracy
+      FROM (
+        SELECT latitude, longitude, created_at FROM doctor_visits WHERE user_id = :userId AND latitude IS NOT NULL ${visitDateFilter}
+        UNION ALL
+        SELECT latitude, longitude, created_at FROM chemist_visits WHERE user_id = :userId AND latitude IS NOT NULL ${visitDateFilter}
+        UNION ALL
+        SELECT latitude, longitude, created_at FROM stockist_visits WHERE user_id = :userId AND latitude IS NOT NULL ${visitDateFilter}
+      ) visits
+    `;
+
+    // Execute all 4 independent distance source queries in parallel
+    const [pingPoints, obtPoints, handshakePoints, visitPoints] = await Promise.all([
+      sequelize.query(pingQuery, { replacements: pingReplacements, type: sequelize.QueryTypes.SELECT })
+        .catch(e => { console.warn('[getUserDailyDistances] location_pings query note:', e.message); return []; }),
+      sequelize.query(obtQuery, { replacements: obtReplacements, type: sequelize.QueryTypes.SELECT })
+        .catch(e => { console.warn('[getUserDailyDistances] offline_bg_tracking query note:', e.message); return []; }),
+      sequelize.query(handshakeQuery, { replacements: handshakeReplacements, type: sequelize.QueryTypes.SELECT })
+        .catch(() => []),
+      sequelize.query(visitQuery, { replacements: visitReplacements, type: sequelize.QueryTypes.SELECT })
+        .catch(() => [])
+    ]);
 
     // Group points by local calendar date (Asia/Kolkata)
     const pointsByDate = {};

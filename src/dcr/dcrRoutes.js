@@ -1,7 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const { authMiddleware } = require('../middleware/authMiddleware');
-const { getStateHeadMobileDcr, getUserWiseVisits, getUserDcrById } = require('./dcrController');
+const { getStateHeadMobileDcr, getUserWiseVisits, getUserDcrById, getFieldOperationsSummary } = require('./dcrController');
 const { getDcrAlerts } = require('./dcrAlertsController');
 const { exportDcrToExcel } = require('./dcrExportController');
 
@@ -13,6 +13,9 @@ router.get('/dcr-statehead-mobile', getStateHeadMobileDcr);
 
 // User-Wise Visit List API
 router.get('/user-wise-visits', getUserWiseVisits);
+
+// Fast SQL-Aggregated Field Operations Summary API
+router.get('/field-operations-summary', getFieldOperationsSummary);
 
 // Smart Alerts / Anomaly Detection API
 router.get('/alerts', getDcrAlerts);

@@ -31,7 +31,8 @@ const uploadToCloudinary = async (imageData, isBase64 = true) => {
 const getAllExpenses = async (req, res) => {
   try {
     const { Expense, User } = req.app.get('models');
-    const { userId, lean, includeInactive } = req.query;
+    const { Op } = require('sequelize');
+    const { userId, lean, includeInactive, startDate, endDate, status, category, paymentStatus, limit } = req.query;
 
     let whereClause = {};
 
@@ -49,12 +50,34 @@ const getAllExpenses = async (req, res) => {
       whereClause.user_id = userId;
     }
 
+    // Server-side date window filtering (prevents scanning whole year unnecessarily)
+    if (startDate && endDate) {
+      whereClause.date = { [Op.between]: [startDate, endDate] };
+    } else if (startDate) {
+      whereClause.date = { [Op.gte]: startDate };
+    } else if (endDate) {
+      whereClause.date = { [Op.lte]: endDate };
+    }
+
+    if (status && status !== 'all') {
+      whereClause.status = status;
+    }
+    if (category && category !== 'all') {
+      whereClause.category = category;
+    }
+    if (paymentStatus && paymentStatus !== 'all') {
+      whereClause.payment_status = paymentStatus;
+    }
+
     const isLean = lean === 'true' || (lean !== 'false' && !userId && isFullAccessRole);
 
     const findOptions = {
       where: whereClause,
-      order: [['created_at', 'DESC']]
+      order: [['date', 'DESC'], ['created_at', 'DESC']]
     };
+    if (limit && parseInt(limit, 10) > 0) {
+      findOptions.limit = Math.min(parseInt(limit, 10), 10000);
+    }
 
     // By default, filter out expenses from inactive users when viewing overall expenses dashboard
     const shouldFilterActiveOnly = !userId && includeInactive !== 'true';
@@ -79,6 +102,8 @@ const getAllExpenses = async (req, res) => {
     }
 
     findOptions.include = [userInclude];
+    findOptions.raw = true;
+    findOptions.nest = true;
 
     const expenses = await Expense.findAll(findOptions);
 
@@ -92,84 +117,95 @@ const getAllExpenses = async (req, res) => {
 
     const visitMap = {};
     const userHqMap = {};
-    if (userIds.length > 0) {
-      try {
-        const sequelize = req.app.get('sequelize');
-        const hqRows = await sequelize.query(
-          `
-          SELECT uho.user_id::text AS user_id, ho.id::text AS hq_id, ho.name AS hq_name
-          FROM user_head_offices uho
-          JOIN head_offices ho ON uho.head_office_id = ho.id
-          WHERE uho.user_id::text IN (:userIds)
-          UNION
-          SELECT u.id::text AS user_id, ho.id::text AS hq_id, ho.name AS hq_name
-          FROM users u
-          JOIN head_offices ho ON u.head_office_id = ho.id
-          WHERE u.id::text IN (:userIds)
-          `,
-          {
-            replacements: { userIds: userIds.map(String) },
-            type: sequelize.QueryTypes.SELECT
-          }
-        );
-        hqRows.forEach(r => {
-          const uid = String(r.user_id);
-          if (!userHqMap[uid]) userHqMap[uid] = [];
-          if (r.hq_name && !userHqMap[uid].includes(r.hq_name)) {
-            userHqMap[uid].push(r.hq_name);
-          }
-        });
-      } catch (hqErr) {
-        console.warn('Error fetching user head offices in getAllExpenses:', hqErr.message);
-      }
-    }
+    const sequelize = req.app.get('sequelize');
+    const shouldFetchVisits = req.query.includeVisits === 'true' || !isLean;
 
-    if (userIds.length > 0 && dates.length > 0) {
-      try {
-        const sequelize = req.app.get('sequelize');
-        const visitQuery = `
-          SELECT 'doctor' AS type, user_id::text AS user_id, date::text, COUNT(*)::int AS count
-          FROM doctor_visits
-          WHERE user_id::text IN (:userIds) AND date::text IN (:dates) AND confirmed = true
-          GROUP BY user_id, date
-          UNION ALL
-          SELECT 'chemist' AS type, user_id::text AS user_id, date::text, COUNT(*)::int AS count
-          FROM chemist_visits
-          WHERE user_id::text IN (:userIds) AND date::text IN (:dates) AND confirmed = true
-          GROUP BY user_id, date
-          UNION ALL
-          SELECT 'stockist' AS type, user_id::text AS user_id, date::text, COUNT(*)::int AS count
-          FROM stockist_visits
-          WHERE user_id::text IN (:userIds) AND date::text IN (:dates) AND confirmed = true
-          GROUP BY user_id, date;
-        `;
-        const vRows = await sequelize.query(visitQuery, {
-          replacements: { userIds: userIds.map(String), dates: dates.map(String) },
+    if (userIds.length > 0 && sequelize) {
+      const sortedDates = dates.slice().sort();
+      const minDate = sortedDates[0];
+      const maxDate = sortedDates[sortedDates.length - 1];
+      const userIdList = userIds.map(String);
+      const userIdSet = new Set(userIdList);
+
+      const hqPromise = sequelize.query(
+        `
+        SELECT uho.user_id::text AS user_id, ho.id::text AS hq_id, ho.name AS hq_name
+        FROM user_head_offices uho
+        JOIN head_offices ho ON uho.head_office_id = ho.id
+        WHERE uho.user_id IN (:userIds)
+        UNION
+        SELECT u.id::text AS user_id, ho.id::text AS hq_id, ho.name AS hq_name
+        FROM users u
+        JOIN head_offices ho ON u.head_office_id = ho.id
+        WHERE u.id IN (:userIds)
+        `,
+        {
+          replacements: { userIds: userIdList },
           type: sequelize.QueryTypes.SELECT
-        });
-        vRows.forEach(r => {
-          const d = r.date ? r.date.split('T')[0] : '';
-          const key = `${r.user_id}_${d}`;
-          if (!visitMap[key]) {
-            visitMap[key] = { doctor: 0, chemist: 0, stockist: 0, total: 0 };
-          }
-          const cnt = Number(r.count) || 0;
-          if (r.type === 'doctor') visitMap[key].doctor += cnt;
-          else if (r.type === 'chemist') visitMap[key].chemist += cnt;
-          else if (r.type === 'stockist') visitMap[key].stockist += cnt;
-          visitMap[key].total += cnt;
-        });
-      } catch (err) {
+        }
+      ).catch(hqErr => {
+        console.warn('Error fetching user head offices in getAllExpenses:', hqErr.message);
+        return [];
+      });
+
+      // Use index-friendly UUID + date range predicates instead of scanning all users
+      const visitPromise = (shouldFetchVisits && minDate && maxDate) ? sequelize.query(
+        `
+        SELECT 'doctor' AS type, user_id::text AS user_id, date::text, COUNT(*)::int AS count
+        FROM doctor_visits
+        WHERE user_id IN (:userIds) AND date >= :minDate AND date <= :maxDate AND confirmed = true
+        GROUP BY user_id, date
+        UNION ALL
+        SELECT 'chemist' AS type, user_id::text AS user_id, date::text, COUNT(*)::int AS count
+        FROM chemist_visits
+        WHERE user_id IN (:userIds) AND date >= :minDate AND date <= :maxDate AND confirmed = true
+        GROUP BY user_id, date
+        UNION ALL
+        SELECT 'stockist' AS type, user_id::text AS user_id, date::text, COUNT(*)::int AS count
+        FROM stockist_visits
+        WHERE user_id IN (:userIds) AND date >= :minDate AND date <= :maxDate AND confirmed = true
+        GROUP BY user_id, date;
+        `,
+        {
+          replacements: { userIds: userIdList, minDate, maxDate },
+          type: sequelize.QueryTypes.SELECT
+        }
+      ).catch(err => {
         console.error('Error fetching batch visits for expenses in getAllExpenses:', err);
-      }
+        return [];
+      }) : Promise.resolve([]);
+
+      const [hqRows, vRows] = await Promise.all([hqPromise, visitPromise]);
+
+      hqRows.forEach(r => {
+        const uid = String(r.user_id);
+        if (!userHqMap[uid]) userHqMap[uid] = [];
+        if (r.hq_name && !userHqMap[uid].includes(r.hq_name)) {
+          userHqMap[uid].push(r.hq_name);
+        }
+      });
+
+      vRows.forEach(r => {
+        if (!userIdSet.has(String(r.user_id))) return;
+        const d = r.date ? r.date.split('T')[0] : '';
+        const key = `${r.user_id}_${d}`;
+        if (!visitMap[key]) {
+          visitMap[key] = { doctor: 0, chemist: 0, stockist: 0, total: 0 };
+        }
+        const cnt = Number(r.count) || 0;
+        if (r.type === 'doctor') visitMap[key].doctor += cnt;
+        else if (r.type === 'chemist') visitMap[key].chemist += cnt;
+        else if (r.type === 'stockist') visitMap[key].stockist += cnt;
+        visitMap[key].total += cnt;
+      });
     }
 
     // Transform the response to match frontend expectations
-    const transformedExpenses = expenses.map(expense => {
-      const expenseObj = expense.toJSON();
+    const transformedExpenses = expenses.map(expenseObj => {
       const dStr = expenseObj.date ? (typeof expenseObj.date === 'string' ? expenseObj.date.split('T')[0] : new Date(expenseObj.date).toISOString().split('T')[0]) : '';
       const vKey = `${expenseObj.user_id}_${dStr}`;
       const visits = visitMap[vKey] || { doctor: 0, chemist: 0, stockist: 0, total: 0 };
+      const hqNames = userHqMap[String(expenseObj.user_id)] || [];
 
       const travelDetails = Array.isArray(expenseObj.travel_details)
         ? expenseObj.travel_details.map(leg => ({ ...leg, km: Number(leg.km) || 0 }))
@@ -179,13 +215,14 @@ const getAllExpenses = async (req, res) => {
 
       const calculatedKm = travelDetails.reduce((sum, leg) => sum + (Number(leg.km) || 0), 0);
       const totalDistanceKm = Number(expenseObj.total_distance_km) || calculatedKm || 0;
+      const hasUserInfo = expenseObj.UserInfo && expenseObj.UserInfo.id;
 
       return {
         ...expenseObj,
         _id: expenseObj.id, // For compatibility with frontend
         user: expenseObj.user_id,
-        userName: expenseObj.user_name || (expenseObj.UserInfo ? expenseObj.UserInfo.name : 'Unknown User'),
-        userIsActive: expenseObj.UserInfo ? expenseObj.UserInfo.is_active : true,
+        userName: expenseObj.user_name || (hasUserInfo ? expenseObj.UserInfo.name : 'Unknown User'),
+        userIsActive: hasUserInfo ? expenseObj.UserInfo.is_active : true,
         totalDistanceKm: totalDistanceKm,
         total_distance_km: totalDistanceKm,
         ratePerKm: expenseObj.rate_per_km,
@@ -194,11 +231,12 @@ const getAllExpenses = async (req, res) => {
         travel_details: travelDetails,
         dailyAllowanceType: expenseObj.daily_allowance_type,
         visits: visits,
-        UserInfo: expenseObj.UserInfo ? {
+        UserInfo: hasUserInfo ? {
           id: expenseObj.UserInfo.id,
           name: expenseObj.UserInfo.name,
           role: expenseObj.UserInfo.role,
-          headOfficeName: expenseObj.UserInfo.headOfficeName || expenseObj.UserInfo.head_office_name,
+          headOfficeName: expenseObj.UserInfo.headOfficeName || expenseObj.UserInfo.head_office_name || hqNames[0] || undefined,
+          headOffices: hqNames,
           is_active: expenseObj.UserInfo.is_active
         } : undefined
       };
