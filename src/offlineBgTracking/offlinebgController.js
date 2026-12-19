@@ -1265,26 +1265,92 @@ const getUserDayTimeline = async (req, res) => {
       return istHours * 60 + istMins;
     };
 
-    // Filter accuracy & jitter, and keep only pings strictly on queryDate in IST
+    const attStartMinEarly = (attendance?.first_punch_in && getISTDateStr(attendance.first_punch_in) === queryDate)
+      ? getMinuteOfDay(attendance.first_punch_in)
+      : null;
+    const attEndMinEarly = (attendance?.last_punch_out && getISTDateStr(attendance.last_punch_out) === queryDate)
+      ? getMinuteOfDay(attendance.last_punch_out)
+      : null;
+
+    // Keep pings strictly on queryDate in IST; if attendance punched, exclude overnight pre-punch / post-punch noise
     const dateFilteredPings = rawPings
       .filter(p => {
-        const dStr = getISTDateStr(p.timestamp);
-        return dStr === queryDate;
+        if (getISTDateStr(p.timestamp) !== queryDate) return false;
+        const pMin = getMinuteOfDay(p.timestamp);
+        if (pMin === null) return false;
+        if (attStartMinEarly !== null && pMin < Math.max(0, attStartMinEarly - 15)) return false;
+        if (attEndMinEarly !== null && pMin > Math.min(1439, attEndMinEarly + 15)) return false;
+        return true;
       })
       .sort((a, b) => new Date(a.timestamp) - new Date(b.timestamp));
 
-    const accuracyPings = filterGPSAccuracy(dateFilteredPings, 100);
-    const filteredPings = filterGPSJitter(accuracyPings, 15);
+    // Step 1: Reject noisy low-accuracy GPS readings (e.g. indoor overnight 80m+ drift)
+    const accuracyPings = filterGPSAccuracy(dateFilteredPings, 50);
 
-    const track = filteredPings.map(p => {
-      const tMin = getMinuteOfDay(p.timestamp);
+    // Step 2: Reject impossible speed spikes / single-ping teleports (> 130 km/h across >= 300m)
+    const antiSpikePings = [];
+    for (const p of accuracyPings) {
+      if (antiSpikePings.length === 0) {
+        antiSpikePings.push(p);
+        continue;
+      }
+      const prev = antiSpikePings[antiSpikePings.length - 1];
+      const dtSec = Math.max(1, (new Date(p.timestamp).getTime() - new Date(prev.timestamp).getTime()) / 1000);
+      const distM = getDistanceMeters(
+        parseFloat(prev.latitude), parseFloat(prev.longitude),
+        parseFloat(p.latitude), parseFloat(p.longitude)
+      );
+      const speedKmh = (distM / 1000) / (dtSec / 3600);
+      if (distM > 300 && speedKmh > 130) {
+        continue;
+      }
+      antiSpikePings.push(p);
+    }
+
+    // Step 3: Collapse stationary GPS starburst/drift clusters (>= 10 mins within 150m) into single clean median coordinates
+    const { stops: rawGpsStops, collapsedRoute } = detectStopsAndCollapseJitter(
+      antiSpikePings,
+      [],
+      150,
+      10
+    );
+
+    // Step 4: Remove remaining micro-jitter (< 35m) & ping-pong reversals on the collapsed route
+    const filteredPings = filterGPSJitter(collapsedRoute, 35);
+
+    // Exclude initial overnight stationary dwell (when employee hasn't left origin yet and no attendance was punched)
+    let firstRealWorkMin = attStartMinEarly;
+    if (firstRealWorkMin === null && filteredPings.length > 0 && rawGpsStops.length > 0) {
+      const firstStop = rawGpsStops[0];
+      const s0 = getMinuteOfDay(firstStop.start_time);
+      const s1 = getMinuteOfDay(firstStop.end_time);
+      // If a stationary dwell starts early (before 08:00 AM / 480m) and lasts >= 30 mins without visits during it, start day at departure
+      if (s0 !== null && s1 !== null && s0 < 480 && (s1 - s0) >= 30) {
+        firstRealWorkMin = Math.max(s0, s1 - 5);
+      }
+    }
+
+    const activeFilteredPings = firstRealWorkMin !== null
+      ? filteredPings.filter((p, idx) => {
+          const pMin = getMinuteOfDay(p.timestamp);
+          // Keep the last anchor ping at/just before firstRealWorkMin so route connects cleanly from Start Point
+          const nextMin = idx + 1 < filteredPings.length ? getMinuteOfDay(filteredPings[idx + 1].timestamp) : null;
+          return (pMin !== null && pMin >= firstRealWorkMin) || (nextMin !== null && nextMin >= firstRealWorkMin);
+        })
+      : filteredPings;
+
+    const track = activeFilteredPings.map(p => {
+      const rawMin = getMinuteOfDay(p.timestamp);
+      const tMin = (firstRealWorkMin !== null && rawMin !== null && rawMin < firstRealWorkMin)
+        ? firstRealWorkMin
+        : rawMin;
       return {
         t: tMin,
-        lat: Number(parseFloat(p.latitude).toFixed(5)),
-        lng: Number(parseFloat(p.longitude).toFixed(5)),
+        lat: Number(parseFloat(p.lat ?? p.latitude).toFixed(5)),
+        lng: Number(parseFloat(p.lng ?? p.longitude).toFixed(5)),
         spd: p.speed ? Math.round(Number(p.speed) * 3.6) : 0,
-        acc: p.accuracy ? Math.round(Number(p.accuracy)) : 10,
-        batt: p.battery ? Math.round(Number(p.battery)) : 85,
+        acc: p.accuracy ? Math.round(Number(p.accuracy)) : 12,
+        batt: p.battery_level || p.battery ? Math.round(Number(p.battery_level || p.battery)) : 85,
         net: p.network_type || '4G',
         timestamp: p.timestamp
       };
@@ -1467,39 +1533,47 @@ const getUserDayTimeline = async (req, res) => {
       .filter(v => getISTDateStr(v.ts) === queryDate)
       .sort((a, b) => new Date(a.ts) - new Date(b.ts));
 
-    // Detect stationary clusters from real GPS track to match stop durations
+    // Detect stationary clusters from real GPS track (already cleaned) matched to confirmed visits
     const { stops: gpsClusters } = detectStopsAndCollapseJitter(
-      filteredPings,
+      antiSpikePings,
       allVisits.filter(v => v.hasOwnGps).map(v => ({ ...v, latitude: v.lat, longitude: v.lng, created_at: v.ts })),
-      120,
+      150,
       10
     );
 
     const segs = [];
     const visitMinutes = allVisits.map(v => getMinuteOfDay(v.ts)).filter(m => m !== null);
     const attStartMin = hasAttendanceOnDay ? getMinuteOfDay(attendance.first_punch_in) : null;
+    const hqDisplay = /hq$/i.test(hqName.trim()) ? hqName.trim() : `${hqName.trim()} HQ`;
+
+    // Anchor start time to attendance, or first departure / work ping, or first confirmed visit
     const startCandidates = [
       attStartMin,
+      firstRealWorkMin,
       track.length > 0 ? track[0].t : null,
       visitMinutes[0] ?? null
     ].filter(m => m !== null && Number.isFinite(m));
-    const startTime = startCandidates.length > 0 ? Math.min(...startCandidates) : 540;
+    const startTime = startCandidates.length > 0 ? Math.max(...(attStartMin !== null ? [attStartMin] : [Math.min(...startCandidates)])) : 540;
+    const effectiveStartTime = attStartMin !== null
+      ? attStartMin
+      : (firstRealWorkMin !== null ? Math.min(firstRealWorkMin, visitMinutes[0] ?? firstRealWorkMin) : startTime);
+
     const startCoord = track.length > 0
       ? [track[0].lat, track[0].lng]
       : (allVisits[0]?.lat && allVisits[0]?.lng ? [allVisits[0].lat, allVisits[0].lng] : [hqLat, hqLng]);
 
     segs.push({
       k: 'start',
-      t0: startTime,
-      t1: startTime,
+      t0: effectiveStartTime,
+      t1: effectiveStartTime,
       lat: startCoord[0],
       lng: startCoord[1],
-      place: track.length > 0 ? 'Start Point' : `${hqName}`,
-      note: hasAttendanceOnDay ? 'Attendance punched' : 'First location fix'
+      place: track.length > 0 ? 'Start Point' : hqDisplay,
+      note: hasAttendanceOnDay ? 'Attendance punched' : 'Duty / movement started'
     });
 
     let prevCoord = startCoord;
-    let prevTime = startTime;
+    let prevTime = effectiveStartTime;
     let totalTripKm = 0;
     let totalMovingMin = 0;
     const stopIntervals = [];
@@ -1537,12 +1611,36 @@ const getUserDayTimeline = async (req, res) => {
         }
       }
 
-      // 1. Trip Segment leading to this visit (STRICTLY forward in time: vTime > prevTime)
+      // 1. Trip Segment leading to this visit (STRICTLY forward in time, trimmed to real departure if stationary before moving)
       if (vTime > prevTime) {
-        const tripDuration = vTime - prevTime;
+        let tripStart = prevTime;
+        if (track.length >= 2) {
+          // If a stationary GPS dwell wrapped prevTime at prevCoord, start the trip when leaving that dwell
+          for (const st of rawGpsStops) {
+            const stStart = getMinuteOfDay(st.start_time);
+            const stEnd = getMinuteOfDay(st.end_time);
+            if (stStart !== null && stEnd !== null && stStart <= prevTime && stEnd > prevTime && stEnd < vTime) {
+              if (getDistanceMeters(prevCoord[0], prevCoord[1], st.lat, st.lng) <= 200) {
+                tripStart = Math.max(tripStart, stEnd);
+              }
+            }
+          }
+          // Also check first track point that actually moved > 100m away from prevCoord
+          const movingPt = track.find(pt =>
+            pt.t > tripStart && pt.t <= vTime &&
+            getDistanceMeters(prevCoord[0], prevCoord[1], pt.lat, pt.lng) > 100
+          );
+          if (movingPt) {
+            const anchorIdx = track.indexOf(movingPt) - 1;
+            if (anchorIdx >= 0 && track[anchorIdx].t > tripStart) {
+              tripStart = track[anchorIdx].t;
+            }
+          }
+        }
+        const tripDuration = Math.max(0, vTime - tripStart);
         let tripKm = 0;
         if (track.length >= 2) {
-          tripKm = getTrackDistKmBetween(prevTime, vTime);
+          tripKm = getTrackDistKmBetween(tripStart, vTime);
         } else if (checkLat !== null && checkLng !== null) {
           const distM = getDistanceMeters(prevCoord[0], prevCoord[1], checkLat, checkLng);
           if (distM > 50 && distM < 200000) {
@@ -1551,18 +1649,18 @@ const getUserDayTimeline = async (req, res) => {
         }
         const avgSpeed = tripDuration > 0 && tripKm > 0 ? Math.min(120, Math.round((tripKm / tripDuration) * 60)) : 0;
 
-        segs.push({
-          k: 'trip',
-          t0: prevTime,
-          t1: vTime,
-          km: tripKm,
-          avg: avgSpeed,
-          from: prevCoord,
-          to: [vLat, vLng]
-        });
-
-        totalTripKm += tripKm;
         if (tripKm > 0 || track.length === 0) {
+          segs.push({
+            k: 'trip',
+            t0: tripStart,
+            t1: vTime,
+            km: tripKm,
+            avg: avgSpeed,
+            from: prevCoord,
+            to: [vLat, vLng]
+          });
+
+          totalTripKm += tripKm;
           totalMovingMin += tripDuration;
         }
       }
@@ -1676,7 +1774,7 @@ const getUserDayTimeline = async (req, res) => {
       : null;
     const lastStopEnd = mergedIntervals.length > 0 ? mergedIntervals[mergedIntervals.length - 1][1] : prevTime;
     const lastPingTime = track.length > 0 ? track[track.length - 1].t : prevTime;
-    const endTime = Math.max(startTime, prevTime, lastStopEnd, lastPingTime, attEndMin ?? 0);
+    const endTime = Math.max(effectiveStartTime, prevTime, lastStopEnd, lastPingTime, attEndMin ?? 0);
 
     if (endTime > prevTime) {
       const endCoord = track.length > 0 ? [track[track.length - 1].lat, track[track.length - 1].lng] : prevCoord;
@@ -1706,14 +1804,14 @@ const getUserDayTimeline = async (req, res) => {
       t1: endTime,
       lat: finalCoord[0],
       lng: finalCoord[1],
-      place: track.length > 0 ? 'Last GPS Point' : `${hqName} HQ`,
+      place: track.length > 0 ? 'Last GPS Point' : hqDisplay,
       note: attEndMin !== null ? 'Punch out · session ended' : 'Last tracked activity'
     });
 
     const finalKm = track.length >= 2
       ? Number((gpsTotalMeters / 1000).toFixed(1))
       : Number(totalTripKm.toFixed(1));
-    const spanMinutes = Math.max(0, endTime - startTime);
+    const spanMinutes = Math.max(0, endTime - effectiveStartTime);
     const workMinutes = (attendance?.total_working_minutes && Number(attendance.total_working_minutes) > 0)
       ? Number(attendance.total_working_minutes)
       : spanMinutes;
@@ -1733,12 +1831,12 @@ const getUserDayTimeline = async (req, res) => {
       chemists: chemistVisits.length,
       stockists: stockistVisits.length,
       dcr: `${allVisits.length} / ${Math.max(allVisits.length, totalPlannedVisits)}`,
-      first: startTime,
+      first: effectiveStartTime,
       last: endTime,
       coverage: coveragePct,
       gapMin: track.length > 0 && coveragePct < 85 ? Math.round((100 - coveragePct) * 2) : 0,
-      planned: `${hqName} HQ`,
-      actual: `${hqName} territory (${allVisits.length} confirmed calls)`,
+      planned: hqDisplay,
+      actual: `${hqDisplay} territory (${allVisits.length} confirmed calls)`,
       plannedCalls: Math.max(allVisits.length, totalPlannedVisits),
       achieved: allVisits.length
     };
@@ -1767,7 +1865,7 @@ const getUserDayTimeline = async (req, res) => {
       segs,
       track: track.length > 0 ? track : (
         segs.some(s => s.lat && s.lng)
-          ? [{ t: startTime, lat: startCoord[0], lng: startCoord[1], spd: 0, acc: 10, batt: 85, net: '4G' }]
+          ? [{ t: effectiveStartTime, lat: startCoord[0], lng: startCoord[1], spd: 0, acc: 10, batt: 85, net: '4G' }]
           : []
       ),
       roll
