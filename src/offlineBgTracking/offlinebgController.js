@@ -1320,13 +1320,32 @@ const getUserDayTimeline = async (req, res) => {
 
     // Exclude initial overnight stationary dwell (when employee hasn't left origin yet and no attendance was punched)
     let firstRealWorkMin = attStartMinEarly;
-    if (firstRealWorkMin === null && filteredPings.length > 0 && rawGpsStops.length > 0) {
+    if (firstRealWorkMin === null && rawGpsStops.length > 0) {
       const firstStop = rawGpsStops[0];
       const s0 = getMinuteOfDay(firstStop.start_time);
       const s1 = getMinuteOfDay(firstStop.end_time);
-      // If a stationary dwell starts early (before 08:00 AM / 480m) and lasts >= 30 mins without visits during it, start day at departure
       if (s0 !== null && s1 !== null && s0 < 480 && (s1 - s0) >= 30) {
         firstRealWorkMin = Math.max(s0, s1 - 5);
+      }
+    }
+    if (firstRealWorkMin === null && antiSpikePings.length >= 2) {
+      const oLat = parseFloat(antiSpikePings[0].latitude);
+      const oLng = parseFloat(antiSpikePings[0].longitude);
+      const oMin = getMinuteOfDay(antiSpikePings[0].timestamp);
+      if (oMin !== null && oMin < 480) {
+        let lastOriginMin = oMin;
+        for (let i = 1; i < antiSpikePings.length; i++) {
+          const d = getDistanceMeters(oLat, oLng, parseFloat(antiSpikePings[i].latitude), parseFloat(antiSpikePings[i].longitude));
+          if (d <= 350) {
+            const m = getMinuteOfDay(antiSpikePings[i].timestamp);
+            if (m !== null) lastOriginMin = m;
+          } else {
+            break;
+          }
+        }
+        if (lastOriginMin - oMin >= 30) {
+          firstRealWorkMin = lastOriginMin;
+        }
       }
     }
 
@@ -2546,75 +2565,270 @@ const getAllUsersRouteData = async (req, res) => {
   }
 };
 
+// Short-TTL cache for device registry list per tenant/database (TTL: 30 seconds)
+const devicesListCache = new Map();
+const invalidateDevicesListCache = (req) => {
+  const key = req?.tenantSlug || req?.headers?.['x-tenant-id'] || req?.app?.get('sequelize')?.config?.database || 'default';
+  devicesListCache.delete(key);
+  devicesListCache.delete('default');
+};
+
 const getDevicesList = async (req, res) => {
   try {
-    const sequelize = req.app.get('sequelize');
-    const models = req.app.get('models');
-    const { User } = models;
+    const sequelize = req.tenantSequelize || req.app.get('sequelize');
+    const models = req.db || req.app.get('models');
+    const { User, UserDevice } = models || {};
 
-    const devices = await sequelize.query(
-      `
-      SELECT 
-        d.device_id,
-        COALESCE(ud.user_id::text, d.payload_user_id::text, d.obt_user_id::text)::uuid as user_id,
-        d.total_points,
-        d.first_seen,
-        d.last_seen,
-        d.last_latitude,
-        d.last_longitude,
-        d.last_speed,
-        d.last_accuracy,
-        d.last_battery_level,
-        d.last_network_type,
-        ud.device_name,
-        ud.device_type,
-        ud.manufacturer,
-        ud.model,
-        ud.status as binding_status,
-        cd.company_device_id,
-        cd.brand as cd_brand,
-        cd.model as cd_model,
-        cd.serial_number as cd_serial
-      FROM (
-        SELECT 
-          COALESCE(obt.device_id, (obt.payload->>'device_id'), 'unknown') as device_id,
-          MAX(obt.user_id::text) as obt_user_id,
-          MAX(obt.payload->>'user_id') as payload_user_id,
-          COUNT(*) as total_points,
-          MIN(COALESCE((obt.payload->>'timestamp_utc')::timestamp with time zone, obt.created_at_utc)) as first_seen,
-          MAX(COALESCE((obt.payload->>'timestamp_utc')::timestamp with time zone, obt.created_at_utc)) as last_seen,
-          (ARRAY_AGG((obt.payload->>'latitude')::numeric ORDER BY COALESCE((obt.payload->>'timestamp_utc')::timestamp with time zone, obt.created_at_utc) DESC))[1] as last_latitude,
-          (ARRAY_AGG((obt.payload->>'longitude')::numeric ORDER BY COALESCE((obt.payload->>'timestamp_utc')::timestamp with time zone, obt.created_at_utc) DESC))[1] as last_longitude,
-          (ARRAY_AGG((obt.payload->>'speed')::numeric ORDER BY COALESCE((obt.payload->>'timestamp_utc')::timestamp with time zone, obt.created_at_utc) DESC))[1] as last_speed,
-          (ARRAY_AGG((obt.payload->>'accuracy')::numeric ORDER BY COALESCE((obt.payload->>'timestamp_utc')::timestamp with time zone, obt.created_at_utc) DESC))[1] as last_accuracy,
-          (ARRAY_AGG((obt.payload->>'battery_level')::numeric ORDER BY COALESCE((obt.payload->>'timestamp_utc')::timestamp with time zone, obt.created_at_utc) DESC))[1] as last_battery_level,
-          (ARRAY_AGG((obt.payload->>'network_type')::text ORDER BY COALESCE((obt.payload->>'timestamp_utc')::timestamp with time zone, obt.created_at_utc) DESC))[1] as last_network_type
-        FROM offline_bg_tracking obt
-        WHERE COALESCE(obt.device_id, (obt.payload->>'device_id')) IS NOT NULL
-        GROUP BY COALESCE(obt.device_id, (obt.payload->>'device_id'), 'unknown')
-      ) d
-      LEFT JOIN user_devices ud ON (ud.device_id = d.device_id OR ud.android_id = d.device_id)
-      LEFT JOIN company_devices cd ON (cd.company_device_id = d.device_id OR cd.android_id = d.device_id OR cd.serial_number = d.device_id OR cd.imei_1 = d.device_id)
-      ORDER BY d.last_seen DESC
-      `,
-      { type: sequelize.QueryTypes.SELECT }
-    );
-
-    const userIds = [...new Set(devices.map(d => d.user_id).filter(Boolean))];
-    const usersMap = {};
-    if (userIds.length > 0) {
-      const users = await User.findAll({
-        where: { id: userIds },
-        attributes: ['id', 'name', 'email', 'role', 'employee_code']
-      });
-      users.forEach(u => { usersMap[u.id] = u; });
+    const cacheKey = req?.tenantSlug || req?.headers?.['x-tenant-id'] || sequelize?.config?.database || 'default';
+    const cached = devicesListCache.get(cacheKey);
+    if (cached && (Date.now() - cached.timestamp < 30000)) {
+      return res.json(cached.body);
     }
 
-    const formattedDevices = devices.map(d => {
-      const u = d.user_id ? usersMap[d.user_id] : null;
-      const lastSeenDate = new Date(d.last_seen);
-      const now = new Date();
-      const diffMinutes = Math.floor((now - lastSeenDate) / (1000 * 60));
+    // Step 1: Discover distinct device_ids using B-tree index skip-scans (ms instead of full table scan)
+    const [obtDistinct, lpDistinct, regDevices, compDevices] = await Promise.all([
+      sequelize.query(
+        `
+        WITH RECURSIVE t AS (
+          (SELECT device_id FROM offline_bg_tracking WHERE device_id IS NOT NULL AND device_id != '' ORDER BY device_id LIMIT 1)
+          UNION ALL
+          SELECT (
+            SELECT obt.device_id
+            FROM offline_bg_tracking obt
+            WHERE obt.device_id > t.device_id
+            ORDER BY obt.device_id
+            LIMIT 1
+          )
+          FROM t
+          WHERE t.device_id IS NOT NULL
+        )
+        SELECT device_id FROM t WHERE device_id IS NOT NULL
+        `,
+        { type: sequelize.QueryTypes.SELECT }
+      ).catch(() => []),
+      sequelize.query(
+        `
+        WITH RECURSIVE t AS (
+          (SELECT device_id FROM location_pings WHERE device_id IS NOT NULL AND device_id != '' ORDER BY device_id LIMIT 1)
+          UNION ALL
+          SELECT (
+            SELECT lp.device_id
+            FROM location_pings lp
+            WHERE lp.device_id > t.device_id
+            ORDER BY lp.device_id
+            LIMIT 1
+          )
+          FROM t
+          WHERE t.device_id IS NOT NULL
+        )
+        SELECT device_id FROM t WHERE device_id IS NOT NULL
+        `,
+        { type: sequelize.QueryTypes.SELECT }
+      ).catch(() => []),
+      UserDevice
+        ? UserDevice.findAll({
+            attributes: ['device_id', 'android_id', 'user_id', 'device_name', 'device_type', 'manufacturer', 'model', 'status', 'last_login'],
+            raw: true
+          }).catch(() => [])
+        : Promise.resolve([]),
+      sequelize.query(
+        `SELECT company_device_id, android_id, serial_number, imei_1, brand, model FROM company_devices`,
+        { type: sequelize.QueryTypes.SELECT }
+      ).catch(() => [])
+    ]);
+
+    const udByDevId = new Map();
+    regDevices.forEach((ud) => {
+      if (ud.device_id) udByDevId.set(String(ud.device_id), ud);
+      if (ud.android_id) udByDevId.set(String(ud.android_id), ud);
+    });
+
+    const cdByDevId = new Map();
+    compDevices.forEach((cd) => {
+      [cd.company_device_id, cd.android_id, cd.serial_number, cd.imei_1]
+        .filter(Boolean)
+        .forEach((key) => cdByDevId.set(String(key), cd));
+    });
+
+    const allDeviceIdSet = new Set();
+    obtDistinct.forEach((r) => r?.device_id && allDeviceIdSet.add(String(r.device_id)));
+    lpDistinct.forEach((r) => r?.device_id && allDeviceIdSet.add(String(r.device_id)));
+    regDevices.forEach((ud) => ud?.device_id && allDeviceIdSet.add(String(ud.device_id)));
+
+    const uniqueDeviceIds = Array.from(allDeviceIdSet);
+
+    // Step 2: Fetch latest telemetry + index-only count per device via LATERAL LIMIT 1 on (device_id, created_at_utc DESC)
+    let telemetryRows = [];
+    if (uniqueDeviceIds.length > 0) {
+      telemetryRows = await sequelize.query(
+        `
+        SELECT
+          d.device_id,
+          COALESCE(obt_cnt.cnt, 0) + COALESCE(lp_cnt.cnt, 0) as total_points,
+          COALESCE(obt_latest.last_seen, lp_latest.last_seen) as last_seen,
+          COALESCE(obt_first.first_seen, lp_latest.last_seen) as first_seen,
+          obt_latest.obt_user_id,
+          obt_latest.payload_user_id,
+          lp_latest.lp_user_id,
+          COALESCE(obt_latest.last_latitude, lp_latest.last_latitude) as last_latitude,
+          COALESCE(obt_latest.last_longitude, lp_latest.last_longitude) as last_longitude,
+          COALESCE(obt_latest.last_speed, lp_latest.last_speed) as last_speed,
+          COALESCE(obt_latest.last_accuracy, lp_latest.last_accuracy) as last_accuracy,
+          COALESCE(obt_latest.last_battery_level, lp_latest.last_battery_level) as last_battery_level,
+          COALESCE(obt_latest.last_network_type, lp_latest.last_network_type) as last_network_type
+        FROM unnest(ARRAY[:deviceIds]::text[]) AS d(device_id)
+        LEFT JOIN LATERAL (
+          SELECT
+            obt.user_id::text as obt_user_id,
+            obt.payload->>'user_id' as payload_user_id,
+            COALESCE((obt.payload->>'timestamp_utc')::timestamp with time zone, obt.created_at_utc) as last_seen,
+            (obt.payload->>'latitude')::numeric as last_latitude,
+            (obt.payload->>'longitude')::numeric as last_longitude,
+            (obt.payload->>'speed')::numeric as last_speed,
+            (obt.payload->>'accuracy')::numeric as last_accuracy,
+            (obt.payload->>'battery_level')::numeric as last_battery_level,
+            (obt.payload->>'network_type')::text as last_network_type
+          FROM offline_bg_tracking obt
+          WHERE obt.device_id = d.device_id
+          ORDER BY obt.created_at_utc DESC
+          LIMIT 1
+        ) obt_latest ON true
+        LEFT JOIN LATERAL (
+          SELECT created_at_utc as first_seen
+          FROM offline_bg_tracking obt
+          WHERE obt.device_id = d.device_id
+          ORDER BY obt.created_at_utc ASC
+          LIMIT 1
+        ) obt_first ON true
+        LEFT JOIN LATERAL (
+          SELECT COUNT(*)::int as cnt
+          FROM offline_bg_tracking obt
+          WHERE obt.device_id = d.device_id
+        ) obt_cnt ON true
+        LEFT JOIN LATERAL (
+          SELECT
+            lp.user_id::text as lp_user_id,
+            lp.device_time_utc as last_seen,
+            lp.latitude as last_latitude,
+            lp.longitude as last_longitude,
+            lp.speed_mps as last_speed,
+            lp.accuracy_m as last_accuracy,
+            lp.battery_pct as last_battery_level,
+            lp.network_type as last_network_type
+          FROM location_pings lp
+          WHERE lp.device_id = d.device_id
+          ORDER BY lp.device_time_utc DESC
+          LIMIT 1
+        ) lp_latest ON true
+        LEFT JOIN LATERAL (
+          SELECT COUNT(*)::int as cnt
+          FROM location_pings lp
+          WHERE lp.device_id = d.device_id
+        ) lp_cnt ON true
+        `,
+        {
+          replacements: { deviceIds: uniqueDeviceIds },
+          type: sequelize.QueryTypes.SELECT
+        }
+      ).catch(async () => {
+        // Fallback without location_pings if that table doesn't exist on a tenant
+        return sequelize.query(
+          `
+          SELECT
+            d.device_id,
+            COALESCE(obt_cnt.cnt, 0) as total_points,
+            obt_latest.last_seen,
+            obt_first.first_seen,
+            obt_latest.obt_user_id,
+            obt_latest.payload_user_id,
+            NULL::text as lp_user_id,
+            obt_latest.last_latitude,
+            obt_latest.last_longitude,
+            obt_latest.last_speed,
+            obt_latest.last_accuracy,
+            obt_latest.last_battery_level,
+            obt_latest.last_network_type
+          FROM unnest(ARRAY[:deviceIds]::text[]) AS d(device_id)
+          LEFT JOIN LATERAL (
+            SELECT
+              obt.user_id::text as obt_user_id,
+              obt.payload->>'user_id' as payload_user_id,
+              COALESCE((obt.payload->>'timestamp_utc')::timestamp with time zone, obt.created_at_utc) as last_seen,
+              (obt.payload->>'latitude')::numeric as last_latitude,
+              (obt.payload->>'longitude')::numeric as last_longitude,
+              (obt.payload->>'speed')::numeric as last_speed,
+              (obt.payload->>'accuracy')::numeric as last_accuracy,
+              (obt.payload->>'battery_level')::numeric as last_battery_level,
+              (obt.payload->>'network_type')::text as last_network_type
+            FROM offline_bg_tracking obt
+            WHERE obt.device_id = d.device_id
+            ORDER BY obt.created_at_utc DESC
+            LIMIT 1
+          ) obt_latest ON true
+          LEFT JOIN LATERAL (
+            SELECT created_at_utc as first_seen
+            FROM offline_bg_tracking obt
+            WHERE obt.device_id = d.device_id
+            ORDER BY obt.created_at_utc ASC
+            LIMIT 1
+          ) obt_first ON true
+          LEFT JOIN LATERAL (
+            SELECT COUNT(*)::int as cnt
+            FROM offline_bg_tracking obt
+            WHERE obt.device_id = d.device_id
+          ) obt_cnt ON true
+          `,
+          { replacements: { deviceIds: uniqueDeviceIds }, type: sequelize.QueryTypes.SELECT }
+        );
+      });
+    }
+
+    const mergedDevices = telemetryRows.map((row) => {
+      const ud = udByDevId.get(String(row.device_id)) || null;
+      const cd = cdByDevId.get(String(row.device_id)) || null;
+      const rawUserId = ud?.user_id || row.lp_user_id || row.payload_user_id || row.obt_user_id || null;
+      return {
+        device_id: row.device_id,
+        user_id: rawUserId ? String(rawUserId) : null,
+        total_points: row.total_points || 0,
+        first_seen: row.first_seen || ud?.last_login || null,
+        last_seen: row.last_seen || ud?.last_login || null,
+        last_latitude: row.last_latitude,
+        last_longitude: row.last_longitude,
+        last_speed: row.last_speed,
+        last_accuracy: row.last_accuracy,
+        last_battery_level: row.last_battery_level,
+        last_network_type: row.last_network_type,
+        device_name: ud?.device_name || null,
+        device_type: ud?.device_type || null,
+        manufacturer: ud?.manufacturer || null,
+        model: ud?.model || null,
+        binding_status: ud?.status || null,
+        company_device_id: cd?.company_device_id || null,
+        cd_brand: cd?.brand || null,
+        cd_model: cd?.model || null,
+        cd_serial: cd?.serial_number || null
+      };
+    }).sort((a, b) => new Date(b.last_seen || 0) - new Date(a.last_seen || 0));
+
+    const userIds = [...new Set(mergedDevices.map(d => d.user_id).filter(Boolean))];
+    const usersMap = {};
+    if (userIds.length > 0 && User) {
+      const users = await User.findAll({
+        where: { id: userIds },
+        attributes: ['id', 'name', 'email', 'role', 'employee_code'],
+        raw: true
+      });
+      users.forEach(u => { usersMap[String(u.id)] = u; });
+    }
+
+    const nowMs = Date.now();
+    const formattedDevices = mergedDevices.map(d => {
+      const u = d.user_id ? usersMap[String(d.user_id)] : null;
+      const lastSeenDate = d.last_seen ? new Date(d.last_seen) : null;
+      const diffMinutes = lastSeenDate && !isNaN(lastSeenDate.getTime())
+        ? Math.floor((nowMs - lastSeenDate.getTime()) / (1000 * 60))
+        : null;
 
       const detectedModel = d.cd_model || d.model || (d.device_name && d.device_name !== 'Unknown Device' ? d.device_name : null) || 'Android Tablet/Mobile';
       const detectedManufacturer = d.cd_brand || d.manufacturer || 'Samsung';
@@ -2631,11 +2845,11 @@ const getDevicesList = async (req, res) => {
         user_email: u ? u.email : null,
         employee_code: u ? u.employee_code : null,
         user_role: u ? u.role : null,
-        total_points: parseInt(d.total_points || 0),
+        total_points: parseInt(d.total_points || 0, 10),
         first_seen: d.first_seen,
         last_seen: d.last_seen,
         minutes_ago: diffMinutes,
-        is_active_now: diffMinutes <= 30,
+        is_active_now: diffMinutes !== null && diffMinutes <= 30,
         last_coordinate: {
           latitude: d.last_latitude ? parseFloat(d.last_latitude) : null,
           longitude: d.last_longitude ? parseFloat(d.last_longitude) : null,
@@ -2649,7 +2863,7 @@ const getDevicesList = async (req, res) => {
       };
     });
 
-    res.json({
+    const responseBody = {
       success: true,
       data: formattedDevices,
       metadata: {
@@ -2657,7 +2871,10 @@ const getDevicesList = async (req, res) => {
         active_now: formattedDevices.filter(d => d.is_active_now).length,
         unassigned: formattedDevices.filter(d => !d.user_id).length
       }
-    });
+    };
+
+    devicesListCache.set(cacheKey, { timestamp: Date.now(), body: responseBody });
+    res.json(responseBody);
 
   } catch (error) {
     console.error('Error in getDevicesList:', error);
@@ -2672,7 +2889,7 @@ const bindDeviceToUser = async (req, res) => {
       return res.status(400).json({ success: false, message: 'device_id and user_id are required' });
     }
 
-    const models = req.app.get('models');
+    const models = req.db || req.app.get('models');
     const { UserDevice, User } = models;
 
     const targetUser = await User.findByPk(user_id);
@@ -2701,6 +2918,8 @@ const bindDeviceToUser = async (req, res) => {
       });
     }
 
+    invalidateDevicesListCache(req);
+
     res.json({
       success: true,
       message: `Device ${device_id} bound to ${targetUser.name} successfully`,
@@ -2714,8 +2933,8 @@ const bindDeviceToUser = async (req, res) => {
 
 const deleteDevice = async (req, res) => {
   try {
-    const sequelize = req.app.get('sequelize');
-    const models = req.app.get('models');
+    const sequelize = req.tenantSequelize || req.app.get('sequelize');
+    const models = req.db || req.app.get('models');
     const { UserDevice } = models || {};
 
     const rawDeviceId = req.params.deviceId || req.body.device_id || req.query.device_id;
@@ -2779,6 +2998,8 @@ const deleteDevice = async (req, res) => {
       );
     } catch (e) {}
 
+    invalidateDevicesListCache(req);
+
     res.json({
       success: true,
       message: `Device ID "${deviceId}" and its data have been permanently deleted`,
@@ -2797,8 +3018,8 @@ const deleteDevice = async (req, res) => {
 
 const bulkDeleteDevices = async (req, res) => {
   try {
-    const sequelize = req.app.get('sequelize');
-    const models = req.app.get('models');
+    const sequelize = req.tenantSequelize || req.app.get('sequelize');
+    const models = req.db || req.app.get('models');
     const { UserDevice } = models || {};
 
     const rawIds = req.body.device_ids;
@@ -2849,6 +3070,8 @@ const bulkDeleteDevices = async (req, res) => {
         { replacements: { deviceIds } }
       );
     } catch (e) {}
+
+    invalidateDevicesListCache(req);
 
     res.json({
       success: true,
