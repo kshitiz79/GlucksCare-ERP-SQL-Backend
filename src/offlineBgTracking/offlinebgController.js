@@ -797,21 +797,21 @@ const getUsersWithLocation = async (req, res) => {
     } catch (e) {}
     const onLeaveUserIds = new Set(activeLeaves.map(l => String(l.employee_id || l.user_id)));
 
-    // 2. Fetch today's visits count per user
+    // 2. Fetch today's CONFIRMED visits count per user (exclude unconfirmed scheduled plans)
     const [docVisits, chemVisits, stVisits] = await Promise.all([
       DoctorVisit ? DoctorVisit.findAll({
-        where: { date: todayStr },
-        attributes: ['user_id', 'latitude', 'longitude', 'created_at'],
+        where: { date: todayStr, confirmed: true },
+        attributes: ['user_id', 'latitude', 'longitude', 'created_at', 'updated_at'],
         raw: true
       }).catch(() => []) : [],
       ChemistVisit ? ChemistVisit.findAll({
-        where: { date: todayStr },
-        attributes: ['user_id', 'latitude', 'longitude', 'created_at'],
+        where: { date: todayStr, confirmed: true },
+        attributes: ['user_id', 'latitude', 'longitude', 'created_at', 'updated_at'],
         raw: true
       }).catch(() => []) : [],
       StockistVisit ? StockistVisit.findAll({
-        where: { date: todayStr },
-        attributes: ['user_id', 'latitude', 'longitude', 'created_at'],
+        where: { date: todayStr, confirmed: true },
+        attributes: ['user_id', 'latitude', 'longitude', 'created_at', 'updated_at'],
         raw: true
       }).catch(() => []) : []
     ]);
@@ -820,9 +820,10 @@ const getUsersWithLocation = async (req, res) => {
     const userLatestVisit = {};
     [...docVisits, ...chemVisits, ...stVisits].forEach(v => {
       const uid = String(v.user_id);
+      const vTs = v.updated_at || v.created_at;
       userVisitCounts[uid] = (userVisitCounts[uid] || 0) + 1;
-      if (!userLatestVisit[uid] || new Date(v.created_at) > new Date(userLatestVisit[uid].created_at)) {
-        userLatestVisit[uid] = v;
+      if (!userLatestVisit[uid] || new Date(vTs) > new Date(userLatestVisit[uid].updated_at || userLatestVisit[uid].created_at)) {
+        userLatestVisit[uid] = { ...v, created_at: vTs };
       }
     });
 
@@ -1138,7 +1139,7 @@ const getUserDayTimeline = async (req, res) => {
       });
     }
 
-    // 1. Fetch Attendance
+    // 1. Fetch Attendance for queryDate
     let attendance = null;
     if (Attendance) {
       attendance = await Attendance.findOne({
@@ -1146,31 +1147,55 @@ const getUserDayTimeline = async (req, res) => {
       });
     }
 
-    // 2. Fetch Doctor Visits
+    // 2. Fetch Visits strictly for queryDate & separate CONFIRMED visits from unconfirmed scheduled plans
     const docAlias = DoctorVisit?.associations?.DoctorInfo ? 'DoctorInfo' : 'Doctor';
-    const doctorVisits = DoctorVisit ? await DoctorVisit.findAll({
+    const allDoctorVisits = DoctorVisit ? await DoctorVisit.findAll({
       where: { user_id: userId, date: queryDate },
-      include: Doctor ? [{ model: Doctor, as: docAlias, attributes: ['id', 'name', 'clinic_name', 'clinic_address', 'latitude', 'longitude'], required: false }] : [],
-      order: [['created_at', 'ASC']]
+      include: [
+        ...(Doctor ? [{ model: Doctor, as: docAlias, attributes: ['id', 'name', 'clinic_name', 'clinic_address', 'latitude', 'longitude'], required: false }] : []),
+        ...(models.Product && DoctorVisit?.associations?.ProductInfo ? [{ model: models.Product, as: 'ProductInfo', attributes: ['id', 'name'], required: false }] : [])
+      ],
+      order: [['updated_at', 'ASC'], ['created_at', 'ASC']]
     }).catch(() => []) : [];
 
-    // 3. Fetch Chemist Visits
     const chemAlias = ChemistVisit?.associations?.ChemistInfo ? 'ChemistInfo' : 'Chemist';
-    const chemistVisits = ChemistVisit ? await ChemistVisit.findAll({
+    const allChemistVisits = ChemistVisit ? await ChemistVisit.findAll({
       where: { user_id: userId, date: queryDate },
       include: Chemist ? [{ model: Chemist, as: chemAlias, attributes: ['id', 'firm_name', 'contact_person_name', 'address', 'latitude', 'longitude'], required: false }] : [],
-      order: [['created_at', 'ASC']]
+      order: [['updated_at', 'ASC'], ['created_at', 'ASC']]
     }).catch(() => []) : [];
 
-    // 4. Fetch Stockist Visits
     const stockAlias = StockistVisit?.associations?.StockistInfo ? 'StockistInfo' : 'Stockist';
-    const stockistVisits = StockistVisit ? await StockistVisit.findAll({
+    const allStockistVisits = StockistVisit ? await StockistVisit.findAll({
       where: { user_id: userId, date: queryDate },
       include: Stockist ? [{ model: Stockist, as: stockAlias, attributes: ['id', 'firm_name', 'registered_business_name', 'registered_office_address', 'latitude', 'longitude'], required: false }] : [],
-      order: [['created_at', 'ASC']]
+      order: [['updated_at', 'ASC'], ['created_at', 'ASC']]
     }).catch(() => []) : [];
 
-    // 5. Fetch GPS pings from location_pings and offline_bg_tracking
+    const doctorVisits = allDoctorVisits.filter(v => Boolean(v.confirmed || v.visit_confirmed));
+    const chemistVisits = allChemistVisits.filter(v => Boolean(v.confirmed || v.visit_confirmed));
+    const stockistVisits = allStockistVisits.filter(v => Boolean(v.confirmed || v.visit_confirmed));
+    const totalPlannedVisits = allDoctorVisits.length + allChemistVisits.length + allStockistVisits.length;
+
+    // Resolve user's active device IDs so offline_bg_tracking & location_pings match cleanly
+    let devIds = [];
+    if (UserDevice) {
+      try {
+        const activeDevs = await UserDevice.findAll({
+          where: { user_id: userId, status: 'ACTIVE' },
+          attributes: ['device_id', 'android_id'],
+          raw: true
+        });
+        devIds = activeDevs.flatMap(d => [d.device_id, d.android_id]).filter(Boolean);
+      } catch (devErr) {
+        console.warn('[getUserDayTimeline] activeDevices lookup note:', devErr.message);
+      }
+    }
+
+    const obtStartBound = new Date(startDate.getTime() - 24 * 60 * 60 * 1000);
+    const obtEndBound = new Date(endDate.getTime() + 24 * 60 * 60 * 1000);
+
+    // 5. Fetch GPS pings strictly for queryDate [00:00:00 .. 23:59:59.999 IST]
     const rawPings = await sequelize.query(
       `
       SELECT 
@@ -1182,7 +1207,7 @@ const getUserDayTimeline = async (req, res) => {
         lp.battery_pct as battery,
         lp.network_type
       FROM location_pings lp
-      WHERE lp.user_id::text = :userId
+      WHERE (lp.user_id::text = :userId ${devIds.length > 0 ? 'OR lp.device_id IN (:devIds)' : ''})
         AND lp.device_time_utc >= :startDate AND lp.device_time_utc <= :endDate
         AND lp.latitude IS NOT NULL AND lp.longitude IS NOT NULL
         AND lp.latitude != 0 AND lp.longitude != 0
@@ -1198,26 +1223,58 @@ const getUserDayTimeline = async (req, res) => {
         (obt.payload->>'battery_level')::numeric as battery,
         (obt.payload->>'network_type')::text as network_type
       FROM offline_bg_tracking obt
-      WHERE (obt.user_id::text = :userId OR (obt.payload->>'user_id') = :userId)
+      WHERE (obt.user_id::text = :userId OR (obt.payload->>'user_id') = :userId ${devIds.length > 0 ? 'OR obt.device_id IN (:devIds)' : ''})
+        AND obt.created_at_utc >= :obtStartBound AND obt.created_at_utc <= :obtEndBound
         AND COALESCE((obt.payload->>'timestamp_utc')::timestamp with time zone, obt.created_at_utc) >= :startDate
         AND COALESCE((obt.payload->>'timestamp_utc')::timestamp with time zone, obt.created_at_utc) <= :endDate
         AND obt.payload->>'latitude' IS NOT NULL AND obt.payload->>'longitude' IS NOT NULL
         AND (obt.payload->>'latitude')::numeric != 0 AND (obt.payload->>'longitude')::numeric != 0
       ORDER BY timestamp ASC
       `,
-      { replacements: { userId, startDate, endDate }, type: sequelize.QueryTypes.SELECT }
+      {
+        replacements: {
+          userId,
+          startDate,
+          endDate,
+          obtStartBound,
+          obtEndBound,
+          ...(devIds.length > 0 ? { devIds } : {})
+        },
+        type: sequelize.QueryTypes.SELECT
+      }
     ).catch(() => []);
+
+    const getISTDateStr = (dateObj) => {
+      if (!dateObj) return null;
+      const d = new Date(dateObj);
+      if (isNaN(d.getTime())) return null;
+      return new Intl.DateTimeFormat('en-CA', {
+        timeZone: 'Asia/Kolkata',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit'
+      }).format(d);
+    };
 
     // Helper to get minute of day in IST (from 0 to 1439)
     const getMinuteOfDay = (dateObj) => {
       const d = new Date(dateObj);
+      if (isNaN(d.getTime())) return null;
       const istHours = (d.getUTCHours() + 5 + Math.floor((d.getUTCMinutes() + 30) / 60)) % 24;
       const istMins = (d.getUTCMinutes() + 30) % 60;
       return istHours * 60 + istMins;
     };
 
-    // Filter and build track
-    const filteredPings = filterGPSJitter(rawPings, 15);
+    // Filter accuracy & jitter, and keep only pings strictly on queryDate in IST
+    const dateFilteredPings = rawPings
+      .filter(p => {
+        const dStr = getISTDateStr(p.timestamp);
+        return dStr === queryDate;
+      })
+      .sort((a, b) => new Date(a.timestamp) - new Date(b.timestamp));
+
+    const accuracyPings = filterGPSAccuracy(dateFilteredPings, 100);
+    const filteredPings = filterGPSJitter(accuracyPings, 15);
 
     const track = filteredPings.map(p => {
       const tMin = getMinuteOfDay(p.timestamp);
@@ -1233,59 +1290,151 @@ const getUserDayTimeline = async (req, res) => {
       };
     });
 
-    // Build timeline segments
-    const segs = [];
+    // Compute real GPS distance along the filtered track (km)
+    let gpsTotalMeters = 0;
+    for (let i = 1; i < track.length; i++) {
+      const d = getDistanceMeters(track[i - 1].lat, track[i - 1].lng, track[i].lat, track[i].lng);
+      if (d < 50000) {
+        gpsTotalMeters += d;
+      }
+    }
+
+    const getTrackDistKmBetween = (tA, tB) => {
+      if (track.length < 2 || tB <= tA) return 0;
+      let meters = 0;
+      for (let i = 1; i < track.length; i++) {
+        if (track[i].t >= tA && track[i - 1].t <= tB) {
+          const d = getDistanceMeters(track[i - 1].lat, track[i - 1].lng, track[i].lat, track[i].lng);
+          if (d < 50000) meters += d;
+        }
+      }
+      return Number((meters / 1000).toFixed(1));
+    };
+
     const hqLat = user.HeadOffice?.latitude ? Number(user.HeadOffice.latitude) : 25.5;
     const hqLng = user.HeadOffice?.longitude ? Number(user.HeadOffice.longitude) : 86.5;
     const hqName = user.HeadOffice?.name || 'HQ';
 
-    // Start segment (from attendance or first ping)
-    const firstPingTime = track.length > 0 ? track[0].t : 540;
-    const startTime = attendance?.first_punch_in ? getMinuteOfDay(attendance.first_punch_in) : firstPingTime;
-    const startCoord = track.length > 0 ? [track[0].lat, track[0].lng] : [hqLat, hqLng];
+    const hasAttendanceOnDay = Boolean(
+      attendance?.first_punch_in && getISTDateStr(attendance.first_punch_in) === queryDate
+    );
 
-    segs.push({
-      k: 'start',
-      t0: startTime,
-      t1: startTime,
-      lat: startCoord[0],
-      lng: startCoord[1],
-      place: track.length > 0 ? 'Start Point' : `${hqName}`,
-      note: attendance?.first_punch_in ? 'Attendance punched' : 'First location fix'
-    });
+    // If there are NO GPS pings, NO confirmed visits, and NO attendance on queryDate -> return clean empty day
+    if (track.length === 0 && doctorVisits.length === 0 && chemistVisits.length === 0 && stockistVisits.length === 0 && !hasAttendanceOnDay) {
+      const emptyPayload = {
+        user: {
+          id: user.id,
+          n: user.name,
+          name: user.name,
+          d: user.role || 'MSR',
+          role: user.role || 'MSR',
+          hq: hqName,
+          mgr: 'HQ Manager',
+          s: 'offline',
+          lat: hqLat,
+          lng: hqLng,
+          km: 0,
+          vis: 0,
+          dcr: `0 / ${totalPlannedVisits}`,
+          batt: 85,
+          net: '4G',
+          gps: false,
+          dev: 'Registered Device'
+        },
+        date: queryDate,
+        empty: true,
+        segs: [],
+        track: [],
+        roll: {
+          km: 0,
+          work: 0,
+          moving: 0,
+          stopped: 0,
+          stops: 0,
+          doctors: 0,
+          chemists: 0,
+          stockists: 0,
+          dcr: `0 / ${totalPlannedVisits}`,
+          first: 540,
+          last: 540,
+          coverage: 0,
+          gapMin: 0,
+          planned: `${hqName} HQ`,
+          actual: totalPlannedVisits > 0 ? `${totalPlannedVisits} scheduled (unconfirmed)` : 'No activity recorded',
+          plannedCalls: totalPlannedVisits,
+          achieved: 0
+        }
+      };
+      return res.json({
+        success: true,
+        ...emptyPayload,
+        data: emptyPayload
+      });
+    }
 
-    // Integrate Visits as Stops
+    // Pick actual check-in/confirmation timestamp within queryDate IST
+    const resolveVisitTimestamp = (v) => {
+      if (v.updated_at && getISTDateStr(v.updated_at) === queryDate) {
+        return v.updated_at;
+      }
+      if (v.created_at && getISTDateStr(v.created_at) === queryDate) {
+        return v.created_at;
+      }
+      return v.updated_at || v.created_at;
+    };
+
+    const resolveProductsText = (v) => {
+      let pd = v.products_detailed;
+      if (typeof pd === 'string') {
+        try { pd = JSON.parse(pd); } catch { pd = null; }
+      }
+      if (Array.isArray(pd) && pd.length > 0) {
+        const names = pd.map(p => (typeof p === 'object' ? (p?.product_name || p?.name) : null)).filter(Boolean);
+        if (names.length > 0) return names.join(', ');
+      }
+      return v.ProductInfo?.name || 'Product Presentation';
+    };
+
+    // Integrate ONLY Confirmed Visits as Stops
     const allVisits = [
       ...doctorVisits.map(v => {
         const doc = v[docAlias] || v.DoctorInfo || v.Doctor;
+        const ownLat = v.latitude && Number(v.latitude) !== 0 ? Number(v.latitude) : null;
+        const ownLng = v.longitude && Number(v.longitude) !== 0 ? Number(v.longitude) : null;
         return {
           type: 'doctor',
           id: v.id,
           name: doc?.name ? `Dr. ${doc.name.replace(/^Dr\.?\s*/i, '')}` : 'Doctor Visit',
           place: doc?.clinic_name || doc?.clinic_address || 'Clinic',
-          lat: v.latitude ? Number(v.latitude) : (doc?.latitude ? Number(doc.latitude) : null),
-          lng: v.longitude ? Number(v.longitude) : (doc?.longitude ? Number(doc.longitude) : null),
+          lat: ownLat,
+          lng: ownLng,
           origLat: doc?.latitude ? Number(doc.latitude) : null,
           origLng: doc?.longitude ? Number(doc.longitude) : null,
-          created_at: v.created_at,
+          hasOwnGps: ownLat !== null && ownLng !== null,
+          ts: resolveVisitTimestamp(v),
+          visitDuration: v.visit_duration ? Number(v.visit_duration) : null,
           notes: v.notes,
-          products: v.products_detailed ? (Array.isArray(v.products_detailed) ? v.products_detailed.map(p => p.name || p.product_name).filter(Boolean).join(', ') || 'Product Presentation' : 'Product Presentation') : 'Product Portfolio',
+          products: resolveProductsText(v),
           samples: v.gifts_given ? (Array.isArray(v.gifts_given) ? v.gifts_given.length : 1) : 0,
           pob: v.notes && /pob/i.test(v.notes) ? v.notes : '—'
         };
       }),
       ...chemistVisits.map(v => {
         const chem = v[chemAlias] || v.Chemist;
+        const ownLat = v.latitude && Number(v.latitude) !== 0 ? Number(v.latitude) : null;
+        const ownLng = v.longitude && Number(v.longitude) !== 0 ? Number(v.longitude) : null;
         return {
           type: 'chemist',
           id: v.id,
           name: chem?.firm_name || chem?.contact_person_name || 'Chemist Visit',
           place: chem?.address || 'Pharmacy Store',
-          lat: v.latitude ? Number(v.latitude) : (chem?.latitude ? Number(chem.latitude) : null),
-          lng: v.longitude ? Number(v.longitude) : (chem?.longitude ? Number(chem.longitude) : null),
+          lat: ownLat,
+          lng: ownLng,
           origLat: chem?.latitude ? Number(chem.latitude) : null,
           origLng: chem?.longitude ? Number(chem.longitude) : null,
-          created_at: v.created_at,
+          hasOwnGps: ownLat !== null && ownLng !== null,
+          ts: resolveVisitTimestamp(v),
+          visitDuration: v.visit_duration ? Number(v.visit_duration) : null,
           notes: v.notes,
           products: 'Order booking & stock check',
           samples: 0,
@@ -1294,60 +1443,134 @@ const getUserDayTimeline = async (req, res) => {
       }),
       ...stockistVisits.map(v => {
         const stock = v[stockAlias] || v.Stockist;
+        const ownLat = v.latitude && Number(v.latitude) !== 0 ? Number(v.latitude) : null;
+        const ownLng = v.longitude && Number(v.longitude) !== 0 ? Number(v.longitude) : null;
         return {
           type: 'stockist',
           id: v.id,
           name: stock?.firm_name || stock?.registered_business_name || 'Stockist Visit',
           place: stock?.registered_office_address || 'Stockist Office',
-          lat: v.latitude ? Number(v.latitude) : (stock?.latitude ? Number(stock.latitude) : null),
-          lng: v.longitude ? Number(v.longitude) : (stock?.longitude ? Number(stock.longitude) : null),
+          lat: ownLat,
+          lng: ownLng,
           origLat: stock?.latitude ? Number(stock.latitude) : null,
           origLng: stock?.longitude ? Number(stock.longitude) : null,
-          created_at: v.created_at,
+          hasOwnGps: ownLat !== null && ownLng !== null,
+          ts: resolveVisitTimestamp(v),
+          visitDuration: v.visit_duration ? Number(v.visit_duration) : null,
           notes: v.notes,
           products: 'Payment collection & inventory review',
           samples: 0,
           pob: v.notes && /pob/i.test(v.notes) ? v.notes : '—'
         };
       })
-    ].sort((a, b) => new Date(a.created_at) - new Date(b.created_at));
+    ]
+      .filter(v => getISTDateStr(v.ts) === queryDate)
+      .sort((a, b) => new Date(a.ts) - new Date(b.ts));
+
+    // Detect stationary clusters from real GPS track to match stop durations
+    const { stops: gpsClusters } = detectStopsAndCollapseJitter(
+      filteredPings,
+      allVisits.filter(v => v.hasOwnGps).map(v => ({ ...v, latitude: v.lat, longitude: v.lng, created_at: v.ts })),
+      120,
+      10
+    );
+
+    const segs = [];
+    const visitMinutes = allVisits.map(v => getMinuteOfDay(v.ts)).filter(m => m !== null);
+    const firstPingTime = track.length > 0 ? track[0].t : (visitMinutes[0] ?? 540);
+    const attStartMin = hasAttendanceOnDay ? getMinuteOfDay(attendance.first_punch_in) : null;
+    const startTime = Math.min(
+      ...[attStartMin, track.length > 0 ? track[0].t : null, visitMinutes[0] ?? null].filter(m => m !== null)
+    );
+    const startCoord = track.length > 0
+      ? [track[0].lat, track[0].lng]
+      : (allVisits[0]?.lat && allVisits[0]?.lng ? [allVisits[0].lat, allVisits[0].lng] : [hqLat, hqLng]);
+
+    segs.push({
+      k: 'start',
+      t0: startTime,
+      t1: startTime,
+      lat: startCoord[0],
+      lng: startCoord[1],
+      place: track.length > 0 ? 'Start Point' : `${hqName}`,
+      note: hasAttendanceOnDay ? 'Attendance punched' : 'First location fix'
+    });
 
     let prevCoord = startCoord;
     let prevTime = startTime;
-    let totalKm = 0;
+    let totalTripKm = 0;
     let totalMovingMin = 0;
-    let totalStoppedMin = 0;
+    const stopIntervals = [];
 
-    allVisits.forEach((visit, vIdx) => {
-      const vTime = getMinuteOfDay(visit.created_at);
-      const vLat = visit.lat || (prevCoord[0] + 0.02);
-      const vLng = visit.lng || (prevCoord[1] + 0.02);
+    allVisits.forEach((visit) => {
+      const rawVisitMin = getMinuteOfDay(visit.ts);
+      const vTime = Math.max(prevTime, rawVisitMin ?? prevTime);
 
-      const tripDuration = Math.max(12, Math.min(45, vTime - prevTime - 20));
-      const tripStart = Math.max(prevTime, vTime - tripDuration);
-      const distM = getDistanceMeters(prevCoord[0], prevCoord[1], vLat, vLng);
-      const distKm = Number(Math.max(1.5, distM / 1000).toFixed(1));
+      // Find matching GPS cluster or nearby track point for coordinates & duration
+      let vLat = visit.lat ?? visit.origLat ?? prevCoord[0];
+      let vLng = visit.lng ?? visit.origLng ?? prevCoord[1];
 
-      // 1. Trip Segment leading to this visit
-      segs.push({
-        k: 'trip',
-        t0: tripStart,
-        t1: vTime,
-        km: distKm,
-        avg: Math.round((distKm / (tripDuration / 60)) || 22),
-        from: prevCoord,
-        to: [vLat, vLng]
-      });
+      let matchedCluster = null;
+      for (const cl of gpsClusters) {
+        const clStartMin = getMinuteOfDay(cl.start_time);
+        const clEndMin = getMinuteOfDay(cl.end_time);
+        if (clStartMin !== null && clEndMin !== null && vTime >= clStartMin - 15 && vTime <= clEndMin + 15) {
+          if (!visit.hasOwnGps || getDistanceMeters(visit.lat, visit.lng, cl.lat, cl.lng) <= 300) {
+            matchedCluster = cl;
+            break;
+          }
+        }
+      }
 
-      totalKm += distKm;
-      totalMovingMin += (vTime - tripStart);
+      // If visit check-in didn't include GPS, check nearest ping within +-10 mins
+      let checkLat = visit.hasOwnGps ? visit.lat : null;
+      let checkLng = visit.hasOwnGps ? visit.lng : null;
+      if (checkLat === null && track.length > 0) {
+        const nearestPing = track.find(pt => Math.abs(pt.t - vTime) <= 10);
+        if (nearestPing) {
+          checkLat = nearestPing.lat;
+          checkLng = nearestPing.lng;
+          vLat = nearestPing.lat;
+          vLng = nearestPing.lng;
+        }
+      }
 
-      // Calculate distance match to registered doctor/chemist location
-      let matchM = 35;
-      let conf = 'high';
-      let verify = 'VERIFIED';
-      if (visit.origLat && visit.origLng && visit.lat && visit.lng) {
-        matchM = Math.round(getDistanceMeters(visit.lat, visit.lng, visit.origLat, visit.origLng));
+      // 1. Trip Segment leading to this visit (STRICTLY forward in time: vTime > prevTime)
+      if (vTime > prevTime) {
+        const tripDuration = vTime - prevTime;
+        let tripKm = 0;
+        if (track.length >= 2) {
+          tripKm = getTrackDistKmBetween(prevTime, vTime);
+        } else if (checkLat !== null && checkLng !== null) {
+          const distM = getDistanceMeters(prevCoord[0], prevCoord[1], checkLat, checkLng);
+          if (distM > 50 && distM < 200000) {
+            tripKm = Number((distM / 1000).toFixed(1));
+          }
+        }
+        const avgSpeed = tripDuration > 0 && tripKm > 0 ? Math.min(120, Math.round((tripKm / tripDuration) * 60)) : 0;
+
+        segs.push({
+          k: 'trip',
+          t0: prevTime,
+          t1: vTime,
+          km: tripKm,
+          avg: avgSpeed,
+          from: prevCoord,
+          to: [vLat, vLng]
+        });
+
+        totalTripKm += tripKm;
+        if (tripKm > 0 || track.length === 0) {
+          totalMovingMin += tripDuration;
+        }
+      }
+
+      // Calculate authentic distance match to registered doctor/chemist location
+      let matchM = null;
+      let conf = 'low';
+      let verify = 'UNMATCHED';
+      if (checkLat !== null && checkLng !== null && visit.origLat && visit.origLng) {
+        matchM = Math.round(getDistanceMeters(checkLat, checkLng, visit.origLat, visit.origLng));
         if (matchM <= 150) {
           verify = 'VERIFIED';
           conf = 'high';
@@ -1358,10 +1581,16 @@ const getUserDayTimeline = async (req, res) => {
           verify = 'MISMATCH';
           conf = 'low';
         }
+      } else if (checkLat !== null && checkLng !== null) {
+        verify = 'UNMATCHED';
+        conf = 'medium';
       }
 
-      const stopDuration = 20 + Math.floor((vIdx % 3) * 10);
-      const stopEnd = vTime + stopDuration;
+      // Realistic stop duration (never fabricated 20/30/40m stacking on bulk-confirm!)
+      const stopDuration = matchedCluster?.duration_mins
+        ? Math.max(1, Math.min(180, matchedCluster.duration_mins))
+        : (visit.visitDuration && visit.visitDuration > 0 ? Math.min(180, visit.visitDuration) : 5);
+      const stopEnd = Math.min(1439, vTime + stopDuration);
 
       // 2. Stop Segment
       segs.push({
@@ -1376,71 +1605,139 @@ const getUserDayTimeline = async (req, res) => {
         matchM,
         conf,
         verify,
-        acc: 12,
+        acc: matchedCluster ? 12 : (checkLat !== null ? 15 : null),
         dcr: {
-          at: vTime + 5,
-          call: Math.round(stopDuration * 0.7),
+          at: vTime,
+          call: stopDuration,
           products: visit.products,
           sample: visit.samples,
           pob: visit.pob
         },
-        note: verify === 'MISMATCH' ? `Stop is ${(matchM / 1000).toFixed(1)} km from registered master location` : null
+        note: checkLat === null
+          ? 'No check-in GPS captured (plotted at master location)'
+          : (verify === 'MISMATCH' && matchM !== null ? `Stop is ${(matchM / 1000).toFixed(1)} km from registered master location` : null)
       });
 
-      totalStoppedMin += stopDuration;
+      stopIntervals.push([vTime, stopEnd]);
       prevCoord = [vLat, vLng];
-      prevTime = stopEnd;
+      prevTime = vTime;
     });
 
-    // End segment
-    const lastPingTime = track.length > 0 ? track[track.length - 1].t : prevTime + 30;
-    const endTime = attendance?.last_punch_out ? getMinuteOfDay(attendance.last_punch_out) : Math.max(prevTime + 20, lastPingTime);
-
-    if (endTime > prevTime) {
-      const returnDistKm = Number((getDistanceMeters(prevCoord[0], prevCoord[1], hqLat, hqLng) / 1000).toFixed(1)) || 5.4;
-      segs.push({
-        k: 'trip',
-        t0: prevTime,
-        t1: endTime,
-        km: returnDistKm,
-        avg: 24,
-        from: prevCoord,
-        to: [hqLat, hqLng]
+    // If GPS clusters exist without matched visits (pure stationary wait > 15m), include in stopIntervals if no visits at all
+    if (allVisits.length === 0 && gpsClusters.length > 0) {
+      gpsClusters.forEach(cl => {
+        const s0 = getMinuteOfDay(cl.start_time);
+        const s1 = getMinuteOfDay(cl.end_time);
+        if (s0 !== null && s1 !== null && s1 > s0) {
+          stopIntervals.push([s0, s1]);
+          segs.push({
+            k: 'stop',
+            t0: s0,
+            t1: s1,
+            lat: cl.lat,
+            lng: cl.lng,
+            entity: 'stationary',
+            name: 'Stationary Stop',
+            place: `${cl.duration_mins} min halt`,
+            matchM: null,
+            conf: 'medium',
+            verify: 'LIKELY',
+            acc: 15,
+            dcr: null,
+            note: `GPS stationary for ${cl.duration_mins} min`
+          });
+        }
       });
-      totalKm += returnDistKm;
-      totalMovingMin += (endTime - prevTime);
+      segs.sort((a, b) => (a.t0 ?? 0) - (b.t0 ?? 0));
     }
 
+    // Merge overlapping stop intervals so stopped time NEVER exceeds real elapsed time
+    stopIntervals.sort((a, b) => a[0] - b[0]);
+    const mergedIntervals = [];
+    for (const [s0, s1] of stopIntervals) {
+      if (mergedIntervals.length === 0) {
+        mergedIntervals.push([s0, s1]);
+      } else {
+        const last = mergedIntervals[mergedIntervals.length - 1];
+        if (s0 <= last[1]) {
+          last[1] = Math.max(last[1], s1);
+        } else {
+          mergedIntervals.push([s0, s1]);
+        }
+      }
+    }
+    const totalStoppedMin = mergedIntervals.reduce((acc, [s0, s1]) => acc + Math.max(0, s1 - s0), 0);
+
+    // End segment
+    const attEndMin = (attendance?.last_punch_out && getISTDateStr(attendance.last_punch_out) === queryDate)
+      ? getMinuteOfDay(attendance.last_punch_out)
+      : null;
+    const lastStopEnd = mergedIntervals.length > 0 ? mergedIntervals[mergedIntervals.length - 1][1] : prevTime;
+    const lastPingTime = track.length > 0 ? track[track.length - 1].t : prevTime;
+    const endTime = Math.max(startTime, prevTime, lastStopEnd, lastPingTime, attEndMin ?? 0);
+
+    if (endTime > prevTime) {
+      const endCoord = track.length > 0 ? [track[track.length - 1].lat, track[track.length - 1].lng] : prevCoord;
+      const tailKm = track.length >= 2
+        ? getTrackDistKmBetween(prevTime, endTime)
+        : 0;
+      const tailDur = endTime - prevTime;
+      if (tailKm > 0 || track.length === 0) {
+        segs.push({
+          k: 'trip',
+          t0: prevTime,
+          t1: endTime,
+          km: tailKm,
+          avg: tailDur > 0 && tailKm > 0 ? Math.min(120, Math.round((tailKm / tailDur) * 60)) : 0,
+          from: prevCoord,
+          to: endCoord
+        });
+        totalTripKm += tailKm;
+        if (tailKm > 0) totalMovingMin += tailDur;
+      }
+    }
+
+    const finalCoord = track.length > 0 ? [track[track.length - 1].lat, track[track.length - 1].lng] : prevCoord;
     segs.push({
       k: 'end',
       t0: endTime,
       t1: endTime,
-      lat: hqLat,
-      lng: hqLng,
-      place: `${hqName} HQ`,
-      note: attendance?.last_punch_out ? `Punch out · session ended` : 'Last tracked GPS activity'
+      lat: finalCoord[0],
+      lng: finalCoord[1],
+      place: track.length > 0 ? 'Last GPS Point' : `${hqName} HQ`,
+      note: attEndMin !== null ? 'Punch out · session ended' : 'Last tracked activity'
     });
 
-    const workMinutes = attendance?.total_working_minutes ? Number(attendance.total_working_minutes) : Math.max(480, (endTime - startTime));
-    const coveragePct = Math.min(100, Math.max(40, Math.round((track.length / Math.max(1, (endTime - startTime) / 5)) * 100)));
+    const finalKm = track.length >= 2
+      ? Number((gpsTotalMeters / 1000).toFixed(1))
+      : Number(totalTripKm.toFixed(1));
+    const spanMinutes = Math.max(0, endTime - startTime);
+    const workMinutes = (attendance?.total_working_minutes && Number(attendance.total_working_minutes) > 0)
+      ? Number(attendance.total_working_minutes)
+      : spanMinutes;
+    const boundedMovingMin = Math.min(totalMovingMin, spanMinutes);
+    const boundedStoppedMin = Math.min(totalStoppedMin, spanMinutes);
+    const coveragePct = spanMinutes > 0 && track.length > 0
+      ? Math.min(100, Math.max(10, Math.round((track.length / Math.max(1, spanMinutes / 5)) * 100)))
+      : 0;
 
     const roll = {
-      km: Number(totalKm.toFixed(1)),
+      km: finalKm,
       work: workMinutes,
-      moving: totalMovingMin,
-      stopped: totalStoppedMin,
-      stops: allVisits.length,
+      moving: boundedMovingMin,
+      stopped: boundedStoppedMin,
+      stops: allVisits.length > 0 ? allVisits.length : stopIntervals.length,
       doctors: doctorVisits.length,
       chemists: chemistVisits.length,
       stockists: stockistVisits.length,
-      dcr: `${allVisits.length} / ${Math.max(allVisits.length, 6)}`,
+      dcr: `${allVisits.length} / ${Math.max(allVisits.length, totalPlannedVisits)}`,
       first: startTime,
       last: endTime,
       coverage: coveragePct,
-      gapMin: coveragePct < 85 ? Math.round((100 - coveragePct) * 4) : 0,
+      gapMin: track.length > 0 && coveragePct < 85 ? Math.round((100 - coveragePct) * 2) : 0,
       planned: `${hqName} HQ`,
-      actual: `${hqName} territory (${allVisits.length} calls)`,
-      plannedCalls: Math.max(allVisits.length, 8),
+      actual: `${hqName} territory (${allVisits.length} confirmed calls)`,
+      plannedCalls: Math.max(allVisits.length, totalPlannedVisits),
       achieved: allVisits.length
     };
 
