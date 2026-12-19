@@ -373,6 +373,7 @@ const getUserWiseVisits = async (req, res) => {
       Doctor,
       Chemist,
       Stockist,
+      Product,
       User
     } = models;
 
@@ -792,7 +793,7 @@ const getUserWiseVisits = async (req, res) => {
  */
 const getUserDcrById = async (req, res) => {
   try {
-    const models = req.app.get('models');
+    const models = req.db || req.app.get('models');
 
     if (!models) {
       return res.status(500).json({
@@ -808,6 +809,7 @@ const getUserDcrById = async (req, res) => {
       Doctor,
       Chemist,
       Stockist,
+      Product,
       User
     } = models;
 
@@ -843,26 +845,43 @@ const getUserDcrById = async (req, res) => {
 
     // Doctor Visits
     if (visit_type === 'all' || visit_type === 'doctor') {
+      const doctorInclude = [
+        {
+          model: Doctor,
+          as: 'DoctorInfo',
+          attributes: ['id', 'name', 'email', 'phone', 'clinic_name', 'clinic_address', 'location', 'qualification', 'specialization']
+        },
+        {
+          model: User,
+          as: 'UserInfo',
+          attributes: userAttributes
+        }
+      ];
+      if (Product && DoctorVisit.associations?.ProductInfo) {
+        doctorInclude.push({
+          model: Product,
+          as: 'ProductInfo',
+          attributes: ['id', 'name', 'dosage'],
+          required: false
+        });
+      }
       fetchPromises.push(
         DoctorVisit.findAll({
           where: dateWhere,
-          include: [
-            {
-              model: Doctor,
-              as: 'DoctorInfo',
-              attributes: ['id', 'name', 'email', 'phone', 'clinic_name', 'clinic_address', 'location', 'qualification', 'specialization']
-            },
-            {
-              model: User,
-              as: 'UserInfo',
-              attributes: userAttributes
-            }
-          ],
+          include: doctorInclude,
           order: [['date', 'DESC']]
         }).then(visits => visits.map(v => {
           const obj = v.toJSON();
           obj.User = obj.UserInfo || null;
           delete obj.UserInfo;
+          if (obj.DoctorInfo) {
+            obj.doctor_name = obj.doctor_name || obj.DoctorInfo.name || null;
+            obj.specialization = obj.specialization || obj.DoctorInfo.specialization || null;
+            obj.clinic_name = obj.clinic_name || obj.DoctorInfo.clinic_name || null;
+          }
+          if (obj.ProductInfo) {
+            obj.product_name = obj.product_name || obj.ProductInfo.name || null;
+          }
           return { visit_type: 'doctor', ...obj };
         }))
       );
@@ -888,7 +907,13 @@ const getUserDcrById = async (req, res) => {
             }
           ],
           order: [['date', 'DESC']]
-        }).then(visits => visits.map(v => ({ visit_type: 'chemist', ...v.toJSON() })))
+        }).then(visits => visits.map(v => {
+          const obj = v.toJSON();
+          if (obj.Chemist) {
+            obj.firm_name = obj.firm_name || obj.Chemist.firm_name || obj.Chemist.contact_person_name || null;
+          }
+          return { visit_type: 'chemist', ...obj };
+        }))
       );
     } else {
       fetchPromises.push(Promise.resolve([]));
@@ -912,13 +937,83 @@ const getUserDcrById = async (req, res) => {
             }
           ],
           order: [['date', 'DESC']]
-        }).then(visits => visits.map(v => ({ visit_type: 'stockist', ...v.toJSON() })))
+        }).then(visits => visits.map(v => {
+          const obj = v.toJSON();
+          if (obj.Stockist) {
+            obj.firm_name = obj.firm_name || obj.Stockist.firm_name || obj.Stockist.registered_business_name || obj.Stockist.contact_person || null;
+          }
+          return { visit_type: 'stockist', ...obj };
+        }))
       );
     } else {
       fetchPromises.push(Promise.resolve([]));
     }
 
     const [doctorVisits, chemistVisits, stockistVisits] = await Promise.all(fetchPromises);
+
+    // 3b. Hydrate product names inside products_detailed / product_id if missing
+    if (Product && doctorVisits.length > 0) {
+      const missingProductIds = new Set();
+      doctorVisits.forEach(v => {
+        if (v.product_id && !v.product_name) {
+          missingProductIds.add(String(v.product_id));
+        }
+        let pd = v.products_detailed;
+        if (typeof pd === 'string') {
+          try { pd = JSON.parse(pd); } catch { pd = []; }
+        }
+        if (Array.isArray(pd)) {
+          pd.forEach(item => {
+            if (typeof item === 'string') {
+              missingProductIds.add(item);
+              return;
+            }
+            const pid = item?.product_id || item?.productId || item?.id;
+            if (pid && !item?.product_name && !item?.name) {
+              missingProductIds.add(String(pid));
+            }
+          });
+        }
+      });
+      if (missingProductIds.size > 0) {
+        try {
+          const foundProducts = await Product.findAll({
+            where: { id: { [Op.in]: Array.from(missingProductIds) } },
+            attributes: ['id', 'name']
+          });
+          const productNameMap = {};
+          foundProducts.forEach(p => {
+            productNameMap[String(p.id).toLowerCase()] = p.name;
+          });
+          doctorVisits.forEach(v => {
+            if (v.product_id && !v.product_name) {
+              v.product_name = productNameMap[String(v.product_id).toLowerCase()] || null;
+            }
+            let pd = v.products_detailed;
+            if (typeof pd === 'string') {
+              try { pd = JSON.parse(pd); } catch { pd = null; }
+            }
+            if (Array.isArray(pd)) {
+              v.products_detailed = pd.map(item => {
+                if (typeof item === 'string') {
+                  const pname = productNameMap[item.toLowerCase()];
+                  return pname ? { product_id: item, product_name: pname, name: pname } : { product_id: item };
+                }
+                if (!item || typeof item !== 'object') return item;
+                const pid = item.product_id || item.productId || item.id;
+                const pname = pid ? productNameMap[String(pid).toLowerCase()] : null;
+                if (pname && !item.product_name && !item.name) {
+                  return { ...item, product_name: pname, name: pname };
+                }
+                return item;
+              });
+            }
+          });
+        } catch (prodLookupErr) {
+          console.warn('Product name hydration skipped in getUserDcrById:', prodLookupErr.message);
+        }
+      }
+    }
 
     // 4. Combine & Sort All Visits for this user
     const combinedVisits = [...doctorVisits, ...chemistVisits, ...stockistVisits];
