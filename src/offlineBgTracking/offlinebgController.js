@@ -1477,11 +1477,13 @@ const getUserDayTimeline = async (req, res) => {
 
     const segs = [];
     const visitMinutes = allVisits.map(v => getMinuteOfDay(v.ts)).filter(m => m !== null);
-    const firstPingTime = track.length > 0 ? track[0].t : (visitMinutes[0] ?? 540);
     const attStartMin = hasAttendanceOnDay ? getMinuteOfDay(attendance.first_punch_in) : null;
-    const startTime = Math.min(
-      ...[attStartMin, track.length > 0 ? track[0].t : null, visitMinutes[0] ?? null].filter(m => m !== null)
-    );
+    const startCandidates = [
+      attStartMin,
+      track.length > 0 ? track[0].t : null,
+      visitMinutes[0] ?? null
+    ].filter(m => m !== null && Number.isFinite(m));
+    const startTime = startCandidates.length > 0 ? Math.min(...startCandidates) : 540;
     const startCoord = track.length > 0
       ? [track[0].lat, track[0].lng]
       : (allVisits[0]?.lat && allVisits[0]?.lng ? [allVisits[0].lat, allVisits[0].lng] : [hqLat, hqLng]);
@@ -1751,11 +1753,11 @@ const getUserDayTimeline = async (req, res) => {
         hq: hqName,
         mgr: 'HQ Manager',
         s: track.length > 0 || allVisits.length > 0 ? 'visiting' : 'offline',
-        lat: prevCoord[0],
-        lng: prevCoord[1],
-        km: Number(totalKm.toFixed(1)),
+        lat: finalCoord[0],
+        lng: finalCoord[1],
+        km: finalKm,
         vis: allVisits.length,
-        dcr: `${allVisits.length} / ${Math.max(allVisits.length, 6)}`,
+        dcr: roll.dcr,
         batt: track.length > 0 ? track[track.length - 1].batt : 85,
         net: track.length > 0 ? track[track.length - 1].net : '4G',
         gps: track.length > 0,
