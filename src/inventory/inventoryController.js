@@ -83,17 +83,35 @@ exports.getSaleStock = async (req, res) => {
 
 
 exports.assignInventoryToUser = async (req, res) => {
-  const transaction = await sequelize.transaction();
+  const { InventoryItem, UserInventory, User } = getModels(req);
+  const sequelize = getSequelize(req);
+  let transaction;
+
   try {
     const { item_id, user_id, quantity } = req.body;
-    
+
+    const qty = Number.parseInt(quantity, 10);
+    if (!item_id || !user_id || !Number.isInteger(qty) || qty <= 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'item_id, user_id, and a positive integer quantity are required'
+      });
+    }
+
+    transaction = await sequelize.transaction();
+
     const item = await InventoryItem.findByPk(item_id, { transaction });
     if (!item) {
       await transaction.rollback();
       return res.status(404).json({ success: false, message: 'Item not found' });
     }
-    
-    const qty = parseInt(quantity);
+
+    const user = await User.findByPk(user_id, { transaction });
+    if (!user) {
+      await transaction.rollback();
+      return res.status(404).json({ success: false, message: 'User not found' });
+    }
+
     if (item.total_stock < qty) {
       await transaction.rollback();
       return res.status(400).json({ success: false, message: 'Not enough stock in admin account' });
@@ -121,13 +139,15 @@ exports.assignInventoryToUser = async (req, res) => {
     await transaction.commit();
     res.status(200).json({ success: true, message: 'Assigned successfully', data: userInv });
   } catch (error) {
-    await transaction.rollback();
+    if (transaction && !transaction.finished) await transaction.rollback();
+    console.error('Error assigning inventory:', error);
     res.status(500).json({ success: false, message: error.message });
   }
 };
 
 exports.getUserInventory = async (req, res) => {
   try {
+    const { UserInventory, InventoryItem } = getModels(req);
     const user_id = req.params.user_id || req.user.id;
     
     const inventory = await UserInventory.findAll({
@@ -147,6 +167,7 @@ exports.getUserInventory = async (req, res) => {
 
 exports.getAllAssignments = async (req, res) => {
   try {
+    const { UserInventory, InventoryItem, User } = getModels(req);
     const inventory = await UserInventory.findAll({
       include: [
         {
@@ -169,6 +190,7 @@ exports.getAllAssignments = async (req, res) => {
 
 exports.getAllGiftDistribution = async (req, res) => {
   try {
+    const { DoctorVisit, Doctor, User, InventoryItem } = getModels(req);
     const visits = await DoctorVisit.findAll({
       where: {
         gifts_given: {
@@ -229,6 +251,7 @@ exports.getAllGiftDistribution = async (req, res) => {
 
 exports.updateInventoryStock = async (req, res) => {
   try {
+    const { InventoryItem } = getModels(req);
     const { id } = req.params;
     const { quantity, action } = req.body; // action: 'add' or 'set'
 
@@ -257,10 +280,15 @@ exports.updateInventoryStock = async (req, res) => {
 };
 
 exports.deleteInventoryItem = async (req, res) => {
-  const transaction = await sequelize.transaction();
+  const { InventoryItem, UserInventory } = getModels(req);
+  const sequelize = getSequelize(req);
+  let transaction;
+
   try {
     const { id } = req.params;
-    
+
+    transaction = await sequelize.transaction();
+
     const item = await InventoryItem.findByPk(id, { transaction });
     if (!item) {
       await transaction.rollback();
@@ -279,7 +307,7 @@ exports.deleteInventoryItem = async (req, res) => {
     await transaction.commit();
     res.json({ success: true, message: 'Inventory item deleted successfully' });
   } catch (error) {
-    await transaction.rollback();
+    if (transaction && !transaction.finished) await transaction.rollback();
     console.error('Error deleting inventory item:', error);
     res.status(500).json({ success: false, message: error.message });
   }

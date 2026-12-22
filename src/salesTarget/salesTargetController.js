@@ -1358,6 +1358,18 @@ const flattenHierarchyChildren = (children = [], depth = 0, out = [], visited = 
   return out;
 };
 
+const formatLongDate = (d) => {
+  if (!d) return null;
+  const parsed = new Date(d);
+  if (isNaN(parsed.getTime())) return null;
+  return parsed.toLocaleDateString('en-IN', {
+    day: '2-digit',
+    month: 'long',
+    year: 'numeric',
+    timeZone: 'Asia/Kolkata'
+  });
+};
+
 /**
  * Shared context builder for sending Sales Target Email / WhatsApp notifications.
  */
@@ -1379,15 +1391,41 @@ const buildTargetNotificationContext = async (sequelize, body = {}) => {
 
   const monthNum = parseInt(node?.targetMonth || targetMonth, 10);
   const yearNum = parseInt(node?.targetYear || targetYear, 10) || new Date().getFullYear();
-  const periodLabel = monthNum >= 1 && monthNum <= 12
+  const hasMonth = monthNum >= 1 && monthNum <= 12;
+  const periodLabel = hasMonth
     ? `${MONTH_NAMES[monthNum - 1]} ${yearNum}`
     : `${yearNum} (Full Year)`;
 
+  const monthLastDay = hasMonth ? new Date(yearNum, monthNum, 0) : new Date(yearNum, 11, 31);
+  const periodRangeText = hasMonth
+    ? `01 ${MONTH_NAMES[monthNum - 1]} – ${String(monthLastDay.getDate()).padStart(2, '0')} ${MONTH_NAMES[monthNum - 1]} ${yearNum}`
+    : `01 January – 31 December ${yearNum}`;
+
+  // Look up target notes / deadline from DB if not already supplied on node
+  let dbNotes = '';
+  let dbDeadline = null;
+  try {
+    const targetParams = { userId: resolvedUserId, yearNum };
+    const monthFilterSql = hasMonth ? 'AND target_month = :monthNum' : '';
+    if (hasMonth) targetParams.monthNum = monthNum;
+    const dbTargets = await sequelize.query(
+      `SELECT notes, completion_deadline FROM sales_targets WHERE user_id = :userId AND target_year = :yearNum ${monthFilterSql} ORDER BY updated_at DESC LIMIT 5`,
+      { replacements: targetParams, type: sequelize.QueryTypes.SELECT }
+    );
+    if (Array.isArray(dbTargets) && dbTargets.length > 0) {
+      dbDeadline = dbTargets.find(t => t.completion_deadline)?.completion_deadline || null;
+      dbNotes = dbTargets.map(t => (t.notes || '').trim()).filter(Boolean).join(' | ');
+    }
+  } catch (noteErr) {
+    console.warn('[SalesTarget Notify] notes lookup skipped:', noteErr.message);
+  }
+
+  const targetNotes = (node?.notes || dbNotes || '').trim();
   const targetAmount = Number(node?.targetAmount || 0);
   const achievedAmount = Number(node?.achievedAmount || 0);
   const achievementPercentage = node?.achievementPercentage ?? (targetAmount > 0 ? Math.round((achievedAmount / targetAmount) * 100) : 0);
   const status = node?.status || (targetAmount > 0 ? (achievementPercentage >= 100 ? 'Completed' : 'Active') : 'Not Set');
-  const deadlineLabel = node?.completionDeadline ? new Date(node.completionDeadline).toLocaleDateString('en-IN') : 'Not Set';
+  const deadlineLabel = formatLongDate(node?.completionDeadline || dbDeadline) || formatLongDate(monthLastDay) || 'Not Set';
   const hqSummary = extractHoText(node?.headOffices, node?.stateName);
 
   const visited = new Set([resolvedUserId]);
@@ -1398,33 +1436,48 @@ const buildTargetNotificationContext = async (sequelize, body = {}) => {
     ? `${periodLabel} | ${isStateRole ? 'State' : 'Team'} Target (${teamRows.length} Member${teamRows.length > 1 ? 's' : ''})`
     : `${periodLabel} | Individual Target`;
 
-  // WhatsApp 6-variable payload (single-line sanitized strings)
-  let detailsVar = `Own HQs: ${hqSummary} | Code: ${userRow.employee_code || 'N/A'}`;
+  // WhatsApp 6-variable payload mapped directly to:
+  // Hello {{1}},
+  // Your sales target for {{2}} has been officially assigned.
+  // Territory / HQ : {{3}}
+  // Assigned Sales Target : {{4}}
+  // Achievement Deadline : {{5}}
+  // Target Breakdown :
+  // {{6}}
+  let breakdownVar = '';
   if (isTeamLead) {
     const items = [];
     let currentLen = 0;
     for (let i = 0; i < teamRows.length; i++) {
       const m = teamRows[i];
-      const entry = `${i + 1}. ${m.name} (${m.role}): Tgt ${fmtInr(m.targetAmount)} / Ach ${fmtInr(m.achievedAmount)} (${m.achievementPercentage}%)`;
+      const entry = `${i + 1}. ${m.name} (${m.role}, ${m.hqText}) - ${fmtInr(m.targetAmount)} (Ach ${fmtInr(m.achievedAmount)}, ${m.achievementPercentage}%)`;
       const sepLen = items.length > 0 ? 3 : 0;
-      if (currentLen + sepLen + entry.length > 900) {
+      if (currentLen + sepLen + entry.length > 880) {
         const remaining = teamRows.length - i;
-        items.push(`+${remaining} more member${remaining > 1 ? 's' : ''}`);
+        items.push(`+${remaining} more team member${remaining > 1 ? 's' : ''}`);
         break;
       }
       items.push(entry);
       currentLen += sepLen + entry.length;
     }
-    detailsVar = items.join(' | ');
+    breakdownVar = `Team Summary (${teamRows.length} Members, Period: ${periodRangeText}): ${items.join(' • ')}`;
+  } else if (targetNotes) {
+    breakdownVar = `${targetNotes} | Period: ${periodRangeText} | Expected Achievement: 100%`;
+  } else {
+    breakdownVar = `Overall Sales Target across all products (${periodRangeText}) | Total Target Value: ${fmtInr(targetAmount)} | Expected Achievement: 100%`;
   }
 
   const bodyVariables = [
-    `${userRow.name} (${userRow.role || node?.role || 'Team Member'})`,
-    scopeLabel,
+    userRow.name,
+    isTeamLead
+      ? `*${periodLabel}* (${isStateRole ? 'State' : 'Team'} - ${teamRows.length} Members)`
+      : `*${periodLabel}*`,
     hqSummary,
-    `Target: ${fmtInr(targetAmount)} | Achieved: ${fmtInr(achievedAmount)} (${achievementPercentage}%)`,
-    `${deadlineLabel} | Status: ${status}`,
-    detailsVar
+    achievedAmount > 0
+      ? `${fmtInr(targetAmount)} (Achieved: ${fmtInr(achievedAmount)} • ${achievementPercentage}%)`
+      : `${fmtInr(targetAmount)}`,
+    `${deadlineLabel}${status ? ` (Status: ${status})` : ''}`,
+    breakdownVar
   ];
 
   // Rich HTML email

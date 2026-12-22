@@ -1,11 +1,15 @@
 const express = require('express');
 const router = express.Router();
+const { authMiddleware } = require('../middleware/authMiddleware');
 const {
   getAllUserManagers,
   getUserManagerById,
   createUserManager,
   deleteUserManager
 } = require('./userManagerController');
+
+// Reporting relationships are tenant-specific and must not be publicly exposed.
+router.use(authMiddleware);
 
 // GET all user managers
 router.get('/', getAllUserManagers);

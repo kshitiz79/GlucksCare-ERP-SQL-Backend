@@ -7,8 +7,7 @@ const { Op } = require('sequelize');
  */
 const getDcrAlerts = async (req, res) => {
   try {
-    const models = req.app.get('models');
-    const sequelize = req.app.get('sequelize');
+    const models = req.db || req.app.get('models');
 
     if (!models) {
       return res.status(500).json({
@@ -75,15 +74,15 @@ const getDcrAlerts = async (req, res) => {
     const [doctorVisits, chemistVisits, stockistVisits] = await Promise.all([
       DoctorVisit.findAll({
         where: dateWhere,
-        attributes: ['id', 'user_id', 'created_at', 'createdAt', 'confirmed', 'visit_confirmed', 'latitude', 'longitude', 'visit_duration']
+        attributes: ['id', 'user_id', 'created_at', 'confirmed', 'visit_confirmed', 'latitude', 'longitude', 'visit_duration']
       }),
       ChemistVisit.findAll({
         where: dateWhere,
-        attributes: ['id', 'user_id', 'created_at', 'createdAt', 'confirmed', 'visit_confirmed', 'latitude', 'longitude', 'visit_duration']
+        attributes: ['id', 'user_id', 'created_at', 'confirmed', 'visit_confirmed', 'latitude', 'longitude', 'visit_duration']
       }),
       StockistVisit.findAll({
         where: dateWhere,
-        attributes: ['id', 'user_id', 'created_at', 'createdAt', 'confirmed', 'visit_confirmed', 'latitude', 'longitude', 'visit_duration']
+        attributes: ['id', 'user_id', 'created_at', 'confirmed', 'visit_confirmed', 'latitude', 'longitude', 'visit_duration']
       })
     ]);
 

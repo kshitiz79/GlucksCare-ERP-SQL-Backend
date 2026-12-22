@@ -1,8 +1,12 @@
-const UserManager = require('./UserManager');
+const defaultDatabase = require('../config/database');
+
+const getModels = (req) => req.db || (req.app && req.app.get('models')) || defaultDatabase;
+const getUserManagerModel = (req) => getModels(req).UserManager;
 
 // GET all user managers
 const getAllUserManagers = async (req, res) => {
   try {
+    const UserManager = getUserManagerModel(req);
     const userManagers = await UserManager.findAll();
     res.json({
       success: true,
@@ -20,6 +24,7 @@ const getAllUserManagers = async (req, res) => {
 // GET user manager by ID
 const getUserManagerById = async (req, res) => {
   try {
+    const UserManager = getUserManagerModel(req);
     const userManager = await UserManager.findByPk(req.params.id);
     if (!userManager) {
       return res.status(404).json({
@@ -42,6 +47,7 @@ const getUserManagerById = async (req, res) => {
 // CREATE a new user manager
 const createUserManager = async (req, res) => {
   try {
+    const UserManager = getUserManagerModel(req);
     const userManager = await UserManager.create(req.body);
     res.status(201).json({
       success: true,
@@ -58,6 +64,7 @@ const createUserManager = async (req, res) => {
 // DELETE a user manager
 const deleteUserManager = async (req, res) => {
   try {
+    const UserManager = getUserManagerModel(req);
     const userManager = await UserManager.findByPk(req.params.id);
     if (!userManager) {
       return res.status(404).json({
