@@ -155,6 +155,37 @@ const sanitizeTemplateParam = (val, maxLen = 1000) => {
   return str.length > maxLen ? `${str.slice(0, maxLen - 3)}...` : str;
 };
 
+const getTemplatePlaceholderCount = (bodyText = '') => {
+  if (!bodyText || typeof bodyText !== 'string') return null;
+  const regex = /\{\{([a-zA-Z0-9_]+)\}\}/g;
+  const seen = [];
+  let m;
+  while ((m = regex.exec(bodyText)) !== null) {
+    if (!seen.includes(m[1])) seen.push(m[1]);
+  }
+  return seen.length;
+};
+
+const fitVariablesToTemplateCount = (vars, expectedCount) => {
+  if (expectedCount === null || expectedCount === undefined) return vars;
+  if (expectedCount <= 0) return [];
+  if (vars.length === expectedCount) return vars;
+  if (expectedCount === 1) {
+    return [sanitizeTemplateParam(vars.filter(Boolean).join(' | '))];
+  }
+  if (vars.length > expectedCount) {
+    // Keep prefix intact and merge remaining items into the last expected slot
+    const head = vars.slice(0, expectedCount - 1);
+    const tail = sanitizeTemplateParam(vars.slice(expectedCount - 1).filter(Boolean).join(' | '));
+    return [...head, tail];
+  }
+  const padded = [...vars];
+  while (padded.length < expectedCount) {
+    padded.push('-');
+  }
+  return padded;
+};
+
 /**
  * Sends a parameterized template message via RBSH WhatsApp Tool API (with campaign & Meta fallback).
  */
@@ -177,7 +208,7 @@ const sendTemplateNotification = async ({
     throw new Error('WhatsApp template is not configured. Please upload the Sales Target template in your WhatsApp tool and configure it under WhatsApp -> Settings.');
   }
 
-  const sanitizedVars = bodyVariables.map((v) => sanitizeTemplateParam(v));
+  let sanitizedVars = bodyVariables.map((v) => sanitizeTemplateParam(v));
   const url = process.env.WHATSAPP_API_URL || 'https://app.aoneix.com';
 
   let headers = null;
@@ -214,7 +245,7 @@ const sendTemplateNotification = async ({
       console.warn('[WhatsApp Template] find-or-create customer failed:', err.message);
     }
 
-    // 2. Resolve templateId & exact template name/language from RBSH templates
+    // 2. Resolve templateId, exact template name/language & expected placeholder count from RBSH templates
     try {
       const tplRes = await fetch(`${url}/templates`, { headers });
       const tplJson = await tplRes.json().catch(() => ({}));
@@ -232,6 +263,10 @@ const sendTemplateNotification = async ({
         if (!resolvedTplId) resolvedTplId = match.id;
         if (match.name) resolvedCampaignName = match.name;
         if (match.language) resolvedLanguage = match.language;
+        const expectedCount = getTemplatePlaceholderCount(match.bodyText);
+        if (expectedCount !== null) {
+          sanitizedVars = fitVariablesToTemplateCount(sanitizedVars, expectedCount);
+        }
       }
     } catch (err) {
       console.warn('[WhatsApp Template] lookup templates failed:', err.message);

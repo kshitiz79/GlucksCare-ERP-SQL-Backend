@@ -10,6 +10,8 @@ const LeaveType = require('../leaveType/LeaveType');
 const Shift = require('../shift/Shift');
 const Doctor = require('../doctor/Doctor');
 const DoctorChangeLog = require('../doctor/DoctorChangeLog');
+const MasterEditRequest = require('../masterEditRequest/MasterEditRequest');
+const PartnerMrAssignment = require('../partnerBridge/PartnerMrAssignment');
 const InvestmentRequest = require('../investmentRequest/InvestmentRequest');
 const Sale = require('../sale/Sale');
 
@@ -101,6 +103,9 @@ function initTenantModels(targetSequelize) {
     Shift: Shift(targetSequelize),
     Doctor: Doctor(targetSequelize),
     DoctorChangeLog: DoctorChangeLog(targetSequelize),
+    MasterEditRequest: MasterEditRequest(targetSequelize),
+    DoctorEditRequest: MasterEditRequest(targetSequelize),
+    PartnerMrAssignment: PartnerMrAssignment(targetSequelize),
     InvestmentRequest: InvestmentRequest(targetSequelize),
     Sale: Sale(targetSequelize),
 
