@@ -20,8 +20,9 @@ const getDistance = (lat1, lon1, lat2, lon2) => {
 // GET all doctor visits
 const getAllDoctorVisits = async (req, res) => {
   try {
-    const { DoctorVisit, Doctor, User, Product } = req.app.get('models');
-    const sequelize = req.app.get('sequelize');
+    const models = req.db || req.app.get('models');
+    const { DoctorVisit, Doctor, User, Product } = models;
+    const sequelize = req.tenantSequelize || req.app.get('sequelize');
     const { Op } = require('sequelize');
     const { startDate, endDate, range, all } = req.query;
 
@@ -606,7 +607,6 @@ const getDoctorVisitsByUserId = async (req, res) => {
     // Trigger auto-scheduling of doctor visits asynchronously in background
     try {
       const { autoScheduleVisits } = require('../utils/autoScheduler');
-      const models = req.app.get('models');
       autoScheduleVisits(sequelize, models, userId, start, end, 'doctor').catch(schedErr => {
         console.error('Failed to run auto-scheduler for doctor visits:', schedErr);
       });

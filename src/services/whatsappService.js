@@ -16,7 +16,7 @@ const getSettings = () => {
       templateId: '2c807ad8-584c-477e-905a-46cece539244'
     },
     salesTarget: {
-      campaignName: 'sales_target_summary',
+      campaignName: 'sales_target_assignment',
       templateId: ''
     }
   };
@@ -179,118 +179,143 @@ const sendTemplateNotification = async ({
 
   const sanitizedVars = bodyVariables.map((v) => sanitizeTemplateParam(v));
   const url = process.env.WHATSAPP_API_URL || 'https://app.aoneix.com';
-  const token = await ensureToken();
-  const headers = {
-    'Content-Type': 'application/json',
-    'Authorization': `Bearer ${token}`
-  };
 
-  // 1. Resolve customerId on RBSH SaaS
-  let customerId = null;
+  let headers = null;
+  let rbshErrorMsg = null;
+
   try {
-    const custRes = await fetch(`${url}/customers/find-or-create`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ mobileNumber: phone, firstName: customerName || 'Team Member' })
-    });
-    const custJson = await custRes.json().catch(() => ({}));
-    const custData = custJson?.data || custJson;
-    customerId = custData?.customerId || custData?.id || custJson?.customerId || custJson?.id || null;
-  } catch (err) {
-    console.warn('[WhatsApp Template] find-or-create customer failed:', err.message);
+    const token = await ensureToken();
+    headers = {
+      'Content-Type': 'application/json',
+      'Authorization': `Bearer ${token}`
+    };
+  } catch (authErr) {
+    rbshErrorMsg = authErr.message;
+    console.warn('[WhatsApp Template] RBSH auth failed, trying Meta fallback if available:', authErr.message);
   }
 
-  // 2. Resolve templateId by campaignName if only campaignName was provided
+  let customerId = null;
   let resolvedTplId = cleanTemplateId;
+  let resolvedCampaignName = cleanCampaignName;
   let resolvedLanguage = language;
-  if (!resolvedTplId && cleanCampaignName) {
+
+  if (headers) {
+    // 1. Resolve customerId on RBSH SaaS
+    try {
+      const custRes = await fetch(`${url}/customers/find-or-create`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ mobileNumber: phone, firstName: customerName || 'Team Member' })
+      });
+      const custJson = await custRes.json().catch(() => ({}));
+      const custData = custJson?.data || custJson;
+      customerId = custData?.customerId || custData?.id || custJson?.customerId || custJson?.id || null;
+    } catch (err) {
+      console.warn('[WhatsApp Template] find-or-create customer failed:', err.message);
+    }
+
+    // 2. Resolve templateId & exact template name/language from RBSH templates
     try {
       const tplRes = await fetch(`${url}/templates`, { headers });
       const tplJson = await tplRes.json().catch(() => ({}));
       const tplList = Array.isArray(tplJson)
         ? tplJson
         : (Array.isArray(tplJson?.content) ? tplJson.content : (Array.isArray(tplJson?.data?.content) ? tplJson.data.content : (Array.isArray(tplJson?.data) ? tplJson.data : [])));
-      const match = tplList.find(t => t.name === cleanCampaignName);
+
+      const match =
+        (resolvedTplId && tplList.find(t => t.id === resolvedTplId)) ||
+        (cleanCampaignName && tplList.find(t => t.name === cleanCampaignName)) ||
+        tplList.find(t => /sales.?target/i.test(t.name || '') && String(t.status || '').toUpperCase() === 'APPROVED') ||
+        tplList.find(t => t.bodyText && /sales target/i.test(t.bodyText) && /\{\{6\}\}/.test(t.bodyText));
+
       if (match) {
-        resolvedTplId = match.id;
+        if (!resolvedTplId) resolvedTplId = match.id;
+        if (match.name) resolvedCampaignName = match.name;
         if (match.language) resolvedLanguage = match.language;
       }
     } catch (err) {
       console.warn('[WhatsApp Template] lookup templates failed:', err.message);
     }
-  }
 
-  // 3. Try RBSH SaaS /templates/send (preferred when conversationId & templateId exist)
-  if (resolvedTplId && customerId) {
-    try {
-      const convRes = await fetch(`${url}/conversations/${customerId}`, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({})
-      });
-      const convJson = await convRes.json().catch(() => ({}));
-      const convData = convJson?.data || convJson;
-      const conversationId = convData?.id || convData?.conversationId || convJson?.id || convJson?.conversationId;
+    // 3. Try RBSH SaaS /templates/send (preferred when conversationId & templateId exist)
+    if (resolvedTplId && customerId) {
+      try {
+        const convRes = await fetch(`${url}/conversations/${customerId}`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({})
+        });
+        const convJson = await convRes.json().catch(() => ({}));
+        const convData = convJson?.data || convJson;
+        const conversationId = convData?.id || convData?.conversationId || convJson?.id || convJson?.conversationId;
 
-      if (conversationId) {
-        const sendRes = await fetch(`${url}/templates/send`, {
+        if (conversationId) {
+          const sendRes = await fetch(`${url}/templates/send`, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({
+              templateId: resolvedTplId,
+              conversationId,
+              ...(sanitizedVars.length > 0 ? { bodyVariables: sanitizedVars } : {})
+            })
+          });
+          const sendJson = await sendRes.json().catch(() => ({}));
+          if (sendRes.ok && sendJson?.success !== false) {
+            return { success: true, provider: 'rbsh_template', phone, customerId, conversationId, response: sendJson };
+          }
+          rbshErrorMsg = sendJson?.message || rbshErrorMsg;
+          console.warn('[WhatsApp Template] /templates/send returned non-ok, falling back to /api/campaigns:', sendJson);
+        }
+      } catch (err) {
+        rbshErrorMsg = err.message;
+        console.warn('[WhatsApp Template] /templates/send error, falling back:', err.message);
+      }
+    }
+
+    // 4. Fallback: RBSH SaaS /api/campaigns with variables
+    if (resolvedTplId && customerId) {
+      try {
+        const formattedVars = {};
+        sanitizedVars.forEach((val, idx) => {
+          formattedVars[String(idx + 1)] = { type: 'STATIC', value: val };
+        });
+
+        const campRes = await fetch(`${url}/api/campaigns`, {
           method: 'POST',
           headers,
           body: JSON.stringify({
+            campaignName: resolvedCampaignName || 'sales_target_assignment',
             templateId: resolvedTplId,
-            conversationId,
-            ...(sanitizedVars.length > 0 ? { bodyVariables: sanitizedVars } : {})
+            customerIds: [customerId],
+            variables: formattedVars
           })
         });
-        const sendJson = await sendRes.json().catch(() => ({}));
-        if (sendRes.ok && sendJson?.success !== false) {
-          return { success: true, provider: 'rbsh_template', phone, customerId, conversationId, response: sendJson };
+        const campText = await campRes.text();
+        if (campRes.ok) {
+          let campJson = {};
+          try { campJson = JSON.parse(campText); } catch {}
+          if (campJson?.success !== false) {
+            return { success: true, provider: 'rbsh_campaign', phone, customerId, response: campJson || campText };
+          }
         }
-        console.warn('[WhatsApp Template] /templates/send returned non-ok, falling back to /api/campaigns:', sendJson);
-      }
-    } catch (err) {
-      console.warn('[WhatsApp Template] /templates/send error, falling back:', err.message);
-    }
-  }
-
-  // 4. Fallback: RBSH SaaS /api/campaigns with variables
-  if (resolvedTplId && customerId) {
-    const formattedVars = {};
-    sanitizedVars.forEach((val, idx) => {
-      formattedVars[String(idx + 1)] = { type: 'STATIC', value: val };
-    });
-
-    const campRes = await fetch(`${url}/api/campaigns`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({
-        campaignName: cleanCampaignName || 'sales_target_summary',
-        templateId: resolvedTplId,
-        customerIds: [customerId],
-        variables: formattedVars
-      })
-    });
-    const campText = await campRes.text();
-    if (campRes.ok) {
-      let campJson = {};
-      try { campJson = JSON.parse(campText); } catch {}
-      if (campJson?.success !== false) {
-        return { success: true, provider: 'rbsh_campaign', phone, customerId, response: campJson || campText };
+        rbshErrorMsg = campText || rbshErrorMsg;
+        console.warn('[WhatsApp Template] /api/campaigns failed:', campRes.status, campText);
+      } catch (err) {
+        rbshErrorMsg = err.message;
       }
     }
-    console.warn('[WhatsApp Template] /api/campaigns failed:', campRes.status, campText);
   }
 
   // 5. Final fallback: Direct Meta Graph API if WHATSAPP_PHONE_NUMBER_ID & WHATSAPP_ACCESS_TOKEN are present
   const metaPhoneId = process.env.WHATSAPP_PHONE_NUMBER_ID;
   const metaToken = process.env.WHATSAPP_ACCESS_TOKEN;
-  if (metaPhoneId && metaToken && cleanCampaignName) {
+  if (metaPhoneId && metaToken && resolvedCampaignName) {
     const metaBody = {
       messaging_product: 'whatsapp',
       to: phone,
       type: 'template',
       template: {
-        name: cleanCampaignName,
+        name: resolvedCampaignName,
         language: { code: resolvedLanguage || 'en_US' },
         ...(sanitizedVars.length > 0
           ? { components: [{ type: 'body', parameters: sanitizedVars.map((text) => ({ type: 'text', text })) }] }
@@ -306,10 +331,10 @@ const sendTemplateNotification = async ({
     if (metaRes.ok && !metaJson.error) {
       return { success: true, provider: 'meta_cloud_api', phone, response: metaJson };
     }
-    throw new Error(metaJson?.error?.message || 'WhatsApp dispatch failed via RBSH and Meta API');
+    throw new Error(metaJson?.error?.message || rbshErrorMsg || 'WhatsApp dispatch failed via RBSH and Meta API');
   }
 
-  throw new Error('Failed to send WhatsApp template. Verify template name/ID in WhatsApp -> Settings and tool connection.');
+  throw new Error(rbshErrorMsg || 'Failed to send WhatsApp template. Verify template name/ID in WhatsApp -> Settings and tool connection.');
 };
 
 module.exports = {

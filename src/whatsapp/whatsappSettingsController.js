@@ -14,7 +14,7 @@ const DEFAULT_SETTINGS = {
     templateId: '2c807ad8-584c-477e-905a-46cece539244'
   },
   salesTarget: {
-    campaignName: 'sales_target_summary',
+    campaignName: 'sales_target_assignment',
     templateId: ''
   }
 };
@@ -104,7 +104,7 @@ const saveSettings = async (req, res) => {
         templateId: invoiceTracking.templateId.trim()
       },
       salesTarget: {
-        campaignName: (salesTarget?.campaignName ?? existing?.salesTarget?.campaignName ?? 'sales_target_summary').trim(),
+        campaignName: (salesTarget?.campaignName ?? existing?.salesTarget?.campaignName ?? 'sales_target_assignment').trim(),
         templateId: (salesTarget?.templateId ?? existing?.salesTarget?.templateId ?? '').trim()
       }
     };

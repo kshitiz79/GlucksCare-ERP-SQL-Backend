@@ -1436,14 +1436,16 @@ const buildTargetNotificationContext = async (sequelize, body = {}) => {
     ? `${periodLabel} | ${isStateRole ? 'State' : 'Team'} Target (${teamRows.length} Member${teamRows.length > 1 ? 's' : ''})`
     : `${periodLabel} | Individual Target`;
 
-  // WhatsApp 6-variable payload mapped directly to:
+  // WhatsApp 8-variable payload mapped directly to the approved
+  // sales_target_assignment template:
   // Hello {{1}},
-  // Your sales target for {{2}} has been officially assigned.
-  // Territory / HQ : {{3}}
-  // Assigned Sales Target : {{4}}
-  // Achievement Deadline : {{5}}
-  // Target Breakdown :
-  // {{6}}
+  // Your sales target for *{{2}}* is assigned.
+  // Territory / HQ: {{3}}
+  // Sales Target: ₹{{4}}
+  // Target Type: {{5}}
+  // Target Period: {{6}}
+  // Deadline: {{7}}
+  // Status: {{8}}
   let breakdownVar = '';
   if (isTeamLead) {
     const items = [];
@@ -1467,17 +1469,22 @@ const buildTargetNotificationContext = async (sequelize, body = {}) => {
     breakdownVar = `Overall Sales Target across all products (${periodRangeText}) | Total Target Value: ${fmtInr(targetAmount)} | Expected Achievement: 100%`;
   }
 
+  const targetAmountLabel = new Intl.NumberFormat('en-IN', {
+    maximumFractionDigits: 0
+  }).format(targetAmount);
+  const targetType = isTeamLead
+    ? `${isStateRole ? 'State' : 'Team'} Sales Target`
+    : 'Individual Sales Target';
+
   const bodyVariables = [
     userRow.name,
-    isTeamLead
-      ? `*${periodLabel}* (${isStateRole ? 'State' : 'Team'} - ${teamRows.length} Members)`
-      : `*${periodLabel}*`,
+    periodLabel,
     hqSummary,
-    achievedAmount > 0
-      ? `${fmtInr(targetAmount)} (Achieved: ${fmtInr(achievedAmount)} • ${achievementPercentage}%)`
-      : `${fmtInr(targetAmount)}`,
-    `${deadlineLabel}${status ? ` (Status: ${status})` : ''}`,
-    breakdownVar
+    targetAmountLabel,
+    targetType,
+    periodLabel,
+    deadlineLabel,
+    status
   ];
 
   // Rich HTML email
