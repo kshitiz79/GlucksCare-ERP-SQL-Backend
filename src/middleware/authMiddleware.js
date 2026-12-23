@@ -190,7 +190,50 @@ const adminAuth = authorize('Super Admin', 'Admin');
 // Manager authorization (includes Admin + Manager roles)
 const managerAuth = authorize('Super Admin', 'Admin', 'National Head', 'State Head', 'Zonal Manager', 'Area Manager', 'Manager');
 
-// Optional auth middleware (attaches tenant context if token, header, or subdomain is present, does not fail if absent)
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+// Resolve and bind tenant context for a userId when called without a Bearer token or tenant header
+const bindTenantByUserId = async (req, userId) => {
+    const cleanUserId = userId ? String(userId).trim() : '';
+    const currentModels = req.app?.get('models');
+    const currentSequelize = req.app?.get('sequelize');
+
+    if (!cleanUserId || !UUID_RE.test(cleanUserId)) {
+        return { models: currentModels, sequelize: currentSequelize, validUuid: false };
+    }
+
+    try {
+        if (currentModels?.User) {
+            const existsInCurrent = await currentModels.User.findByPk(cleanUserId, { attributes: ['id'] });
+            if (existsInCurrent) {
+                return { models: currentModels, sequelize: currentSequelize, validUuid: true };
+            }
+        }
+
+        // Only scan active tenants if request did not already pin a specific tenant header/token
+        if (!req.tenant) {
+            const tenantInfo = await resolveTenantForContext(req, { id: cleanUserId });
+            if (tenantInfo?.tenantDb) {
+                bindTenantToRequest(req, tenantInfo.tenant, tenantInfo.tenantDb);
+                return {
+                    models: tenantInfo.tenantDb.models,
+                    sequelize: tenantInfo.tenantDb.sequelize,
+                    validUuid: true
+                };
+            }
+        }
+    } catch (err) {
+        console.warn('⚠️ [bindTenantByUserId] warning:', err.message);
+    }
+
+    return {
+        models: req.app?.get('models') || currentModels,
+        sequelize: req.app?.get('sequelize') || currentSequelize,
+        validUuid: true
+    };
+};
+
+// Optional auth middleware (attaches tenant context and req.user if valid token is present, does not fail if absent/expired)
 const optionalAuth = async (req, res, next) => {
     try {
         const authHeader = req.header('Authorization');
@@ -210,6 +253,21 @@ const optionalAuth = async (req, res, next) => {
         if (tenantInfo) {
             bindTenantToRequest(req, tenantInfo.tenant, tenantInfo.tenantDb);
         }
+
+        if (decoded?.id) {
+            const userModel = tenantInfo?.tenantDb?.models?.User || User;
+            const user = await userModel.findByPk(decoded.id, {
+                attributes: { exclude: ['password', 'password_hash'] }
+            }).catch(() => null);
+
+            if (user) {
+                const tokenIatMs = decoded.iat ? decoded.iat * 1000 : 0;
+                const validAfterMs = user.tokens_valid_after ? new Date(user.tokens_valid_after).getTime() : 0;
+                if (!validAfterMs || !tokenIatMs || tokenIatMs >= validAfterMs) {
+                    req.user = user;
+                }
+            }
+        }
         next();
     } catch (e) {
         next();
@@ -222,5 +280,6 @@ module.exports = {
     authorize,
     adminAuth,
     managerAuth,
-    optionalAuth
+    optionalAuth,
+    bindTenantByUserId
 };

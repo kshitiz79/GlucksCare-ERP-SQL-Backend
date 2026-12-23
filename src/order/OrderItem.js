@@ -39,17 +39,17 @@ const OrderItem = (sequelize) => {
     },
     free_quantity: {
       type: DataTypes.INTEGER,
-      allowNull: false,
+      allowNull: true,
       defaultValue: 0
     },
     rate: {
       type: DataTypes.DECIMAL(12, 2),
-      allowNull: false,
+      allowNull: true,
       defaultValue: 0.00
     },
     discount_percent: {
       type: DataTypes.DECIMAL(5, 2),
-      allowNull: false,
+      allowNull: true,
       defaultValue: 0.00
     },
     line_total: {

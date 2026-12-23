@@ -1,6 +1,8 @@
 const Chemist = require('../chemist/Chemist');
 const User = require('../user/User');
 const { getActiveVisitDistanceConfig } = require('../dcrSettings/dcrSettingsHelper');
+const { bindTenantByUserId } = require('../middleware/authMiddleware');
+const { getIstTodayYmd, resolveIstDateRange } = require('../utils/istDateRange');
 
 // Haversine formula for distance calculation
 const getDistance = (lat1, lon1, lat2, lon2) => {
@@ -21,49 +23,18 @@ const getDistance = (lat1, lon1, lat2, lon2) => {
 const getAllChemistVisits = async (req, res) => {
   try {
     const { ChemistVisit } = req.app.get('models');
-    const { Op } = require('sequelize');
     const { startDate, endDate, range, all } = req.query;
 
     let whereClause = {};
-    const now = new Date();
-    const istOffsetMs = 5.5 * 60 * 60 * 1000;
-    const nowIST = new Date(now.getTime() + istOffsetMs);
-    const formatYMD = (d) => {
-      const y = d.getUTCFullYear();
-      const m = String(d.getUTCMonth() + 1).padStart(2, '0');
-      const day = String(d.getUTCDate()).padStart(2, '0');
-      return `${y}-${m}-${day}`;
-    };
+    const rangeInfo = resolveIstDateRange({
+      range,
+      startDate,
+      endDate,
+      defaultRange: all === 'true' ? null : 'today'
+    });
 
-    const today = formatYMD(nowIST);
-    const yesterdayDate = new Date(nowIST.getTime() - 24 * 60 * 60 * 1000);
-    const yesterday = formatYMD(yesterdayDate);
-
-    const activeRange = range || (!startDate && !endDate && all !== 'true' ? 'today' : null);
-
-    if (startDate && endDate) {
-      whereClause.date = { [Op.between]: [startDate, endDate] };
-    } else if (startDate) {
-      whereClause.date = startDate;
-    } else if (activeRange === 'yesterday') {
-      whereClause.date = yesterday;
-    } else if (activeRange === 'today') {
-      whereClause.date = today;
-    } else if (activeRange === 'last7days' || activeRange === 'week' || activeRange === 'thisweek') {
-      const d = new Date(nowIST.getTime() - 7 * 24 * 60 * 60 * 1000);
-      whereClause.date = { [Op.between]: [formatYMD(d), today] };
-    } else if (activeRange === 'last30days') {
-      const d = new Date(nowIST.getTime() - 30 * 24 * 60 * 60 * 1000);
-      whereClause.date = { [Op.between]: [formatYMD(d), today] };
-    } else if (activeRange === 'month' || activeRange === 'thismonth') {
-      const firstDay = `${nowIST.getUTCFullYear()}-${String(nowIST.getUTCMonth() + 1).padStart(2, '0')}-01`;
-      whereClause.date = { [Op.between]: [firstDay, today] };
-    } else if (activeRange === 'lastmonth') {
-      const firstDayLastMonth = new Date(Date.UTC(nowIST.getUTCFullYear(), nowIST.getUTCMonth() - 1, 1));
-      const lastDayLastMonth = new Date(Date.UTC(nowIST.getUTCFullYear(), nowIST.getUTCMonth(), 0));
-      whereClause.date = { [Op.between]: [formatYMD(firstDayLastMonth), formatYMD(lastDayLastMonth)] };
-    } else if (activeRange === 'upcoming') {
-      whereClause.date = { [Op.gt]: today };
+    if (rangeInfo.dateFilter) {
+      whereClause.date = rangeInfo.dateFilter;
     }
 
     const chemistVisits = await ChemistVisit.findAll({
@@ -103,11 +74,36 @@ const getChemistVisitById = async (req, res) => {
   }
 };
 
-// CREATE a new chemist visit
+// CREATE a new chemist visit (supports token-optional calls via user_id / userId / params.userId)
 const createChemistVisit = async (req, res) => {
   try {
-    const { ChemistVisit, Chemist, User } = req.app.get('models'); // Get models from app context
-    const { chemist_id, user_id, date, notes } = req.body;
+    const chemist_id = req.body.chemist_id || req.body.chemistId;
+    const user_id = req.params?.userId || req.body.user_id || req.body.userId || req.user?.id;
+    const date = req.body.date || req.body.visit_date || req.body.visitDate || getIstTodayYmd();
+    const notes = req.body.notes ?? req.body.note ?? '';
+
+    if (!chemist_id) {
+      return res.status(400).json({
+        success: false,
+        message: 'chemist_id is required'
+      });
+    }
+    if (!user_id) {
+      return res.status(400).json({
+        success: false,
+        message: 'user_id is required'
+      });
+    }
+
+    const { validUuid } = await bindTenantByUserId(req, user_id);
+    if (!validUuid) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid user_id format'
+      });
+    }
+
+    const { ChemistVisit, Chemist, User } = req.app.get('models');
 
     // Validate chemist exists
     const chemist = await Chemist.findByPk(chemist_id);
@@ -127,10 +123,11 @@ const createChemistVisit = async (req, res) => {
       });
     }
 
-    // Validate if an unconfirmed visit exists for this chemist on the same day
+    // Validate if an unconfirmed visit exists for this chemist & user on the same day
     const existingUnconfirmedVisit = await ChemistVisit.findOne({
       where: {
         chemist_id,
+        user_id,
         date,
         confirmed: false
       }
@@ -147,7 +144,7 @@ const createChemistVisit = async (req, res) => {
       chemist_id,
       user_id,
       date,
-      notes
+      notes: String(notes)
     });
 
     res.status(201).json({
@@ -301,76 +298,30 @@ const confirmChemistVisit = async (req, res) => {
   }
 };
 
-// GET visits by user ID
+// GET visits by user ID (works without Bearer token and resolves tenant automatically from userId)
 const getChemistVisitsByUserId = async (req, res) => {
   try {
-    const { ChemistVisit, Chemist, User } = req.app.get('models');
-    const sequelize = req.app.get('sequelize');
-    const { Op } = require('sequelize');
     const { userId } = req.params;
     const { startDate, endDate, range } = req.query;
 
-    let whereClause = { user_id: userId };
-    const now = new Date();
-    const formatYMD = (d) => {
-      const y = d.getFullYear();
-      const m = String(d.getMonth() + 1).padStart(2, '0');
-      const day = String(d.getDate()).padStart(2, '0');
-      return `${y}-${m}-${day}`;
-    };
-
-    const today = formatYMD(now);
-    const yesterdayDate = new Date(now);
-    yesterdayDate.setDate(yesterdayDate.getDate() - 1);
-    const yesterday = formatYMD(yesterdayDate);
-
-    // Compute start and end dates for auto-scheduling
-    let start = startDate || today;
-    let end = endDate || today;
-
-    // Apply date filters only if explicitly requested
-    if (startDate && endDate) {
-      whereClause.date = { [Op.between]: [startDate, endDate] };
-    } else if (startDate) {
-      whereClause.date = startDate;
-    } else if (range === 'yesterday') {
-      whereClause.date = yesterday;
-      start = yesterday;
-      end = yesterday;
-    } else if (range === 'today') {
-      whereClause.date = today;
-      start = today;
-      end = today;
-    } else if (range === 'last7days' || range === 'week' || range === 'thisweek') {
-      const d = new Date(now);
-      d.setDate(d.getDate() - 7);
-      start = formatYMD(d);
-      end = today;
-      whereClause.date = { [Op.between]: [start, today] };
-    } else if (range === 'last30days') {
-      const d = new Date(now);
-      d.setDate(d.getDate() - 30);
-      start = formatYMD(d);
-      end = today;
-      whereClause.date = { [Op.between]: [start, today] };
-    } else if (range === 'month' || range === 'thismonth') {
-      const firstDay = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-01`;
-      start = firstDay;
-      end = today;
-      whereClause.date = { [Op.between]: [firstDay, today] };
-    } else if (range === 'lastmonth') {
-      const firstDayLastMonth = new Date(now.getFullYear(), now.getMonth() - 1, 1);
-      const lastDayLastMonth = new Date(now.getFullYear(), now.getMonth(), 0);
-      start = formatYMD(firstDayLastMonth);
-      end = formatYMD(lastDayLastMonth);
-      whereClause.date = { [Op.between]: [start, end] };
-    } else if (range === 'upcoming') {
-      const d = new Date(now);
-      d.setDate(d.getDate() + 14); // auto-schedule upcoming 14 days
-      start = today;
-      end = formatYMD(d);
-      whereClause.date = { [Op.gt]: today };
+    const { validUuid } = await bindTenantByUserId(req, userId);
+    if (!validUuid) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid userId format'
+      });
     }
+
+    const { ChemistVisit, Chemist } = req.app.get('models');
+    const sequelize = req.app.get('sequelize');
+
+    let whereClause = { user_id: userId };
+    const rangeInfo = resolveIstDateRange({ range, startDate, endDate });
+    if (rangeInfo.dateFilter) {
+      whereClause.date = rangeInfo.dateFilter;
+    }
+    const start = rangeInfo.start;
+    const end = rangeInfo.end;
 
     // Trigger auto-scheduling of chemist visits asynchronously in background
     try {
@@ -542,25 +493,31 @@ const bulkConfirmChemistVisits = async (req, res) => {
   }
 };
 
-// BULK CREATE / SCHEDULE chemist visits
+// BULK CREATE / SCHEDULE chemist visits (works with or without Bearer token when user_id/userId is provided)
 const bulkCreateChemistVisits = async (req, res) => {
+  // Accept either { visits: [...] } or direct array [...]
+  const visits = Array.isArray(req.body) ? req.body : req.body?.visits;
+
+  if (!Array.isArray(visits) || visits.length === 0) {
+    return res.status(400).json({
+      success: false,
+      message: 'Request body must contain an array of visits (e.g. { visits: [...] } or direct JSON array [...])'
+    });
+  }
+
+  const defaultUserId = req.params?.userId || req.body?.user_id || req.body?.userId || req.user?.id;
+  const firstItemUserId = visits[0]?.user_id || visits[0]?.userId;
+  const tenantLookupUserId = defaultUserId || firstItemUserId;
+  if (tenantLookupUserId) {
+    await bindTenantByUserId(req, tenantLookupUserId);
+  }
+
   const sequelize = req.app.get('sequelize');
   const transaction = await sequelize.transaction();
   try {
     const { ChemistVisit, Chemist, User } = req.app.get('models');
 
-    // Accept either { visits: [...] } or direct array [...]
-    let visits = Array.isArray(req.body) ? req.body : req.body.visits;
-
-    if (!Array.isArray(visits) || visits.length === 0) {
-      await transaction.rollback();
-      return res.status(400).json({
-        success: false,
-        message: 'Request body must contain an array of visits (e.g. { visits: [...] } or direct JSON array [...])'
-      });
-    }
-
-    const currentUserId = req.user?.id;
+    const currentUserId = defaultUserId;
     const createdVisits = [];
     const skippedVisits = [];
     const errors = [];
@@ -569,7 +526,7 @@ const bulkCreateChemistVisits = async (req, res) => {
       const item = visits[i];
       const chemistId = item.chemist_id || item.chemistId;
       const targetUserId = item.user_id || item.userId || currentUserId;
-      const visitDate = item.date || item.visit_date || item.visitDate;
+      const visitDate = item.date || item.visit_date || item.visitDate || (req.query?.range === 'today' ? getIstTodayYmd() : null);
       const notes = item.notes || item.note || '';
 
       if (!chemistId) {
@@ -658,6 +615,14 @@ const bulkCreateChemistVisits = async (req, res) => {
   }
 };
 
+// Unified token-free endpoint for POST /api/chemist-visits/user/:userId (supports single visit or bulk array/{visits})
+const saveChemistVisitsByUserId = async (req, res) => {
+  if (Array.isArray(req.body) || Array.isArray(req.body?.visits)) {
+    return bulkCreateChemistVisits(req, res);
+  }
+  return createChemistVisit(req, res);
+};
+
 module.exports = {
   getAllChemistVisits,
   getChemistVisitById,
@@ -666,6 +631,7 @@ module.exports = {
   deleteChemistVisit,
   confirmChemistVisit,
   getChemistVisitsByUserId,
+  saveChemistVisitsByUserId,
   bulkConfirmChemistVisits,
   bulkCreateChemistVisits
 };

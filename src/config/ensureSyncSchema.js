@@ -124,7 +124,39 @@ async function ensureOrderTables(sequelize, models = null) {
         ALTER TABLE order_items ADD COLUMN IF NOT EXISTS notes VARCHAR(255);
       `).catch(() => {});
 
+      // Relax any legacy NOT NULL constraints on orders (e.g. doctor_name, product_name, quantity, user_name from older schema)
+      const [notNullCols] = await sequelize.query(`
+        SELECT a.attname AS column_name
+        FROM pg_attribute a
+        JOIN pg_class c ON a.attrelid = c.oid
+        JOIN pg_namespace n ON c.relnamespace = n.oid
+        WHERE n.nspname = 'public'
+          AND c.relname = 'orders'
+          AND a.attnum > 0
+          AND NOT a.attisdropped
+          AND a.attnotnull = true
+      `).catch(() => [[]]);
+
+      const requiredOrderCols = new Set([
+        'id', 'order_number', 'order_date', 'user_id', 'party_type',
+        'total_items', 'total_quantity', 'total_amount', 'status'
+      ]);
+      for (const row of notNullCols || []) {
+        const col = row.column_name;
+        if (col && !requiredOrderCols.has(col)) {
+          await sequelize.query(`ALTER TABLE orders ALTER COLUMN "${col}" DROP NOT NULL;`).catch(() => {});
+        }
+      }
+
+      // Backfill any legacy rows missing order_number before ensuring unique index
+      await sequelize.query(`
+        UPDATE orders
+        SET order_number = 'ORD-LEGACY-' || UPPER(SUBSTRING(id::text, 1, 8))
+        WHERE order_number IS NULL;
+      `).catch(() => {});
+
       for (const idxSql of [
+        'CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_order_number ON orders (order_number) WHERE order_number IS NOT NULL;',
         'CREATE INDEX IF NOT EXISTS idx_orders_user_id ON orders (user_id);',
         'CREATE INDEX IF NOT EXISTS idx_orders_date ON orders (order_date DESC);',
         'CREATE INDEX IF NOT EXISTS idx_orders_status ON orders (status);',

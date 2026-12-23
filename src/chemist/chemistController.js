@@ -1002,17 +1002,19 @@ const getChemistsByHeadOffice = async (req, res) => {
 };
 
 // GET chemists for current user's head offices
-const getMyChemists = async (req, res) => {
+const fetchChemistsForUser = async (req, res, targetUserId, { range, startDate, endDate } = {}) => {
   try {
     const models = req.app.get('models');
     const sequelize = req.app.get('sequelize');
     if (!models || !models.Chemist || !models.HeadOffice || !models.User || !models.ChemistAnnualTurnover || !models.ChemistVisit) {
       throw new Error('Required models are not available');
     }
+    const { Op } = require('sequelize');
     const { Chemist, HeadOffice, User, ChemistAnnualTurnover, Area, ChemistVisit } = models;
     const { resolveUserHeadOfficeIds } = require('../utils/userHeadOfficeHelper');
+    const { resolveIstDateRange } = require('../utils/istDateRange');
 
-    const user = await User.findByPk(req.user.id);
+    const user = await User.findByPk(targetUserId);
 
     if (!user) {
       return res.status(404).json({
@@ -1030,10 +1032,40 @@ const getMyChemists = async (req, res) => {
       });
     }
 
+    const rangeInfo = resolveIstDateRange({ range, startDate, endDate });
+    const whereClause = {
+      head_office_id: { [Op.in]: headOfficeIds }
+    };
+
+    const visitsInRangeByChemist = new Map();
+    if (rangeInfo.hasDateFilter) {
+      const rangeVisits = await ChemistVisit.findAll({
+        where: {
+          user_id: targetUserId,
+          date: rangeInfo.dateFilter
+        },
+        order: [['date', 'DESC'], ['created_at', 'DESC']],
+        raw: true
+      });
+      const visitChemistIds = [];
+      for (const v of rangeVisits) {
+        if (v.chemist_id && !visitsInRangeByChemist.has(v.chemist_id)) {
+          visitsInRangeByChemist.set(v.chemist_id, v);
+          visitChemistIds.push(v.chemist_id);
+        }
+      }
+      if (visitChemistIds.length === 0) {
+        return res.json({
+          success: true,
+          count: 0,
+          data: []
+        });
+      }
+      whereClause.id = { [Op.in]: visitChemistIds };
+    }
+
     const chemists = await Chemist.findAll({
-      where: {
-        head_office_id: { [require('sequelize').Op.in]: headOfficeIds }
-      },
+      where: whereClause,
       include: [
         {
           model: HeadOffice,
@@ -1055,11 +1087,11 @@ const getMyChemists = async (req, res) => {
 
     const chemistIds = chemists.map(c => c.id);
 
-    // Fetch last visits by the logged-in user
-    const lastVisits = chemistIds.length > 0 && req.user ? await ChemistVisit.findAll({
+    // Fetch last visits by the target user
+    const lastVisits = chemistIds.length > 0 ? await ChemistVisit.findAll({
       where: {
-        user_id: req.user.id,
-        chemist_id: { [require('sequelize').Op.in]: chemistIds }
+        user_id: targetUserId,
+        chemist_id: { [Op.in]: chemistIds }
       },
       attributes: [
         'chemist_id',
@@ -1132,6 +1164,7 @@ const getMyChemists = async (req, res) => {
         ...cleanChemistObj
       } = chemistObj;
 
+      const rangeVisit = visitsInRangeByChemist.get(chemistObj.id);
       return {
         ...cleanChemistObj,
         id: chemistObj.id,
@@ -1153,7 +1186,14 @@ const getMyChemists = async (req, res) => {
 
         // Visited stats (by any user)
         lastVisitedDateAny: lastVisitedDateAny,
-        daysSinceLastVisitAny: daysSinceLastVisitAny
+        daysSinceLastVisitAny: daysSinceLastVisitAny,
+
+        ...(rangeVisit ? {
+          visit_id: rangeVisit.id,
+          visit_date: rangeVisit.date,
+          visit_confirmed: !!rangeVisit.confirmed,
+          visit_notes: rangeVisit.notes || ''
+        } : {})
       };
     });
 
@@ -1165,6 +1205,32 @@ const getMyChemists = async (req, res) => {
   } catch (error) {
     console.error('Get my chemists error:', error);
     res.status(500).json({
+      success: false,
+      message: error.message || 'Server error'
+    });
+  }
+};
+
+const getMyChemists = async (req, res) => {
+  return fetchChemistsForUser(req, res, req.user.id, req.query || {});
+};
+
+// GET chemists for a user ID without requiring Bearer token (supports ?range=today, startDate, endDate)
+const getChemistsByUserId = async (req, res) => {
+  try {
+    const { bindTenantByUserId } = require('../middleware/authMiddleware');
+    const { userId } = req.params;
+    const { validUuid } = await bindTenantByUserId(req, userId);
+    if (!validUuid) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid userId format'
+      });
+    }
+    return fetchChemistsForUser(req, res, userId, req.query || {});
+  } catch (error) {
+    console.error('Get chemists by userId error:', error);
+    return res.status(500).json({
       success: false,
       message: error.message || 'Server error'
     });
@@ -1727,6 +1793,7 @@ module.exports = {
   deleteChemist,
   getChemistsByHeadOffice,
   getMyChemists,
+  getChemistsByUserId,
   createBulkChemists,
   getVisitedChemistsInRange,
   getUnvisitedChemistsInRange

@@ -8,20 +8,22 @@ const {
   deleteChemistVisit,
   confirmChemistVisit,
   getChemistVisitsByUserId,
+  saveChemistVisitsByUserId,
   bulkConfirmChemistVisits,
   bulkCreateChemistVisits
 } = require('./chemistVisitController');
-const { authMiddleware } = require('../middleware/authMiddleware');
 
 // GET all chemist visits
 router.get('/', getAllChemistVisits);
 
-// BULK SCHEDULE chemist visits (MUST come before /:id to avoid route conflict)
-router.post('/bulk-schedule', authMiddleware, bulkCreateChemistVisits);
-router.post('/bulk', authMiddleware, bulkCreateChemistVisits);
+// BULK SCHEDULE chemist visits (MUST come before /:id to avoid route conflict; token-optional when user_id provided)
+router.post('/bulk-schedule', bulkCreateChemistVisits);
+router.post('/bulk', bulkCreateChemistVisits);
 
-// GET visits by user ID (MUST come before /:id to avoid route conflict)
+// USER-BASED chemist visits without Bearer token (MUST come before /:id to avoid route conflict)
 router.get('/user/:userId', getChemistVisitsByUserId);
+router.post('/user/:userId/bulk-schedule', saveChemistVisitsByUserId);
+router.post('/user/:userId', saveChemistVisitsByUserId);
 
 // GET chemist visit by ID
 router.get('/:id', getChemistVisitById);

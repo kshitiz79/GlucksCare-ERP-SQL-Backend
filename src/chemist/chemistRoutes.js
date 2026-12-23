@@ -9,6 +9,7 @@ const {
   deleteChemist,
   getChemistsByHeadOffice,
   getMyChemists,
+  getChemistsByUserId,
   createBulkChemists,
   getVisitedChemistsInRange,
   getUnvisitedChemistsInRange
@@ -44,6 +45,9 @@ router.get('/by-head-office/:headOfficeId', authMiddleware, getChemistsByHeadOff
 
 // GET chemists for current user's head offices
 router.get('/my-chemists', authMiddleware, getMyChemists);
+
+// GET chemists for a user ID without requiring Bearer token (supports ?range=today, startDate, endDate)
+router.get('/user/:userId', getChemistsByUserId);
 
 // POST filters for visited/unvisited in date range
 router.post('/visited-in-range', authMiddleware, getVisitedChemistsInRange);
