@@ -49,8 +49,9 @@ const User = (sequelize) => {
     role: {
       type: DataTypes.STRING(50),
       allowNull: false,
+      defaultValue: 'MSR',
       validate: {
-        isIn: [['Super Admin', 'Admin', 'Opps Team', 'National Head', 'State Head', 'Zonal Manager', 'Area Manager', 'Manager', 'User', 'Accounts', 'Logistics']]
+        isIn: [['Super Admin', 'Admin', 'Opps Team', 'National Head', 'State Head', 'Zonal Manager', 'Area Manager', 'Manager', 'MSR', 'User', 'Accounts', 'Logistics']]
       }
     },
 
@@ -194,8 +195,15 @@ const User = (sequelize) => {
   });
 };
 
-// Hash password before saving
+// Normalize role & hash password before saving
 const setupHooks = (UserModel) => {
+  UserModel.beforeValidate((user) => {
+    const roleVal = String(user.role || '').trim().toLowerCase();
+    if (roleVal === 'user' || roleVal === 'msr') {
+      user.role = 'MSR';
+    }
+  });
+
   UserModel.beforeCreate(async (user) => {
     if (user.password_hash) {
       const salt = await bcrypt.genSalt(10);

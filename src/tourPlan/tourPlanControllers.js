@@ -1,4 +1,5 @@
 const ROLE_HIERARCHY = {
+  'MSR': 1,
   'User': 1,
   'MR': 1,
   'Manager': 2,
@@ -695,6 +696,74 @@ const getAllPlansAdmin = async (req, res) => {
   }
 };
 
+// GET active users who have not submitted a tour plan for a selected month.
+// Draft and returned plans are intentionally included: neither has been submitted.
+const getNonSubmittingUsersAdmin = async (req, res) => {
+  try {
+    const models = getModels(req);
+    const { User, TourPlan } = models;
+    const month = Number(req.query.month || new Date().getMonth() + 1);
+    const year = Number(req.query.year || new Date().getFullYear());
+    if (!Number.isInteger(month) || month < 1 || month > 12 || !Number.isInteger(year) || year < 2020) {
+      return res.status(400).json({ success: false, message: 'A valid month (1-12) and year are required' });
+    }
+
+    const { Op } = require('sequelize');
+    const excludedRoles = ['Super Admin', 'Admin', 'Opps Team'];
+    const [activeUsers, plans] = await Promise.all([
+      User.findAll({
+        where: { is_active: true, role: { [Op.notIn]: excludedRoles } },
+        attributes: ['id', 'name', 'email', 'role', 'employee_code'],
+        order: [['name', 'ASC']]
+      }),
+      TourPlan.findAll({
+        where: { month, year },
+        attributes: ['user_id', 'status', 'updatedAt', 'createdAt']
+      })
+    ]);
+
+    // A user is counted as submitted when any plan for this period is Submitted or Approved.
+    const plansByUser = new Map();
+    plans.forEach(plan => {
+      const row = plan.toJSON();
+      const current = plansByUser.get(row.user_id) || [];
+      current.push(row);
+      plansByUser.set(row.user_id, current);
+    });
+
+    const data = activeUsers.map(user => {
+      const userPlans = plansByUser.get(user.id) || [];
+      const submitted = userPlans.some(plan => ['Submitted', 'Approved'].includes(plan.status));
+      if (submitted) return null;
+      const mostRecentPlan = [...userPlans].sort((a, b) => new Date(b.updatedAt || b.updated_at || b.createdAt || b.created_at) - new Date(a.updatedAt || a.updated_at || a.createdAt || a.created_at))[0];
+      return {
+        id: user.id,
+        name: user.name,
+        email: user.email,
+        role: user.role,
+        employeeCode: user.employee_code,
+        planStatus: mostRecentPlan?.status || 'Not Created',
+        lastUpdatedAt: mostRecentPlan?.updatedAt || mostRecentPlan?.updated_at || mostRecentPlan?.createdAt || mostRecentPlan?.created_at || null
+      };
+    }).filter(Boolean);
+
+    res.json({
+      success: true,
+      month,
+      year,
+      summary: {
+        activeUsers: activeUsers.length,
+        submittedUsers: activeUsers.length - data.length,
+        notSubmittedUsers: data.length
+      },
+      data
+    });
+  } catch (error) {
+    console.error('Get non-submitting tour-plan users error:', error);
+    res.status(500).json({ success: false, message: error.message || 'Unable to load non-submitting users' });
+  }
+};
+
 // GET users availability for a date
 const getUsersAvailability = async (req, res) => {
   try {
@@ -713,7 +782,7 @@ const getUsersAvailability = async (req, res) => {
     // 1. Fetch all active users across all levels who can participate in joint work
     const users = await User.findAll({
       where: {
-        role: ['Super Admin', 'Admin', 'National Head', 'State Head', 'Zonal Manager', 'Area Manager', 'Manager', 'User', 'MR'],
+        role: ['Super Admin', 'Admin', 'National Head', 'State Head', 'Zonal Manager', 'Area Manager', 'Manager', 'MSR', 'User', 'MR'],
         id: { [Op.ne]: req.user.id },
         is_active: true
       },
@@ -1908,6 +1977,7 @@ module.exports = {
   returnPlan,
   getPendingApprovals,
   getAllPlansAdmin,
+  getNonSubmittingUsersAdmin,
   getUsersAvailability,
   getIncomingCollaborations,
   getAcceptedCollaborations,

@@ -4,6 +4,237 @@ const { Op } = require('sequelize');
 const getModels = (req) => req?.db || (req?.app && req?.app.get('models')) || defaultDb;
 const getSequelize = (req) => req?.tenantSequelize || (req?.app && req?.app.get('sequelize')) || defaultDb.sequelize;
 
+const isTargetAdmin = (req) => ['Admin', 'Super Admin'].includes(req.user?.role);
+
+const normalizeSecondaryItems = async (items, models, transaction) => {
+  if (!Array.isArray(items) || items.length === 0) {
+    throw new Error('Add at least one product to the secondary target');
+  }
+
+  const productIds = items.map(item => item?.productId).filter(Boolean);
+  if (productIds.length !== items.length || new Set(productIds).size !== productIds.length) {
+    throw new Error('Each secondary target product must be selected only once');
+  }
+
+  const products = await models.Product.findAll({
+    where: { id: productIds },
+    attributes: ['id', 'name'],
+    transaction
+  });
+  const productsById = new Map(products.map(product => [product.id, product]));
+
+  if (productsById.size !== productIds.length) {
+    throw new Error('One or more selected products no longer exist');
+  }
+
+  return items.map(item => {
+    const quantity = Number(item.quantity);
+    const targetAmount = Number(item.targetAmount);
+    if (!Number.isFinite(quantity) || quantity <= 0 || !Number.isFinite(targetAmount) || targetAmount <= 0) {
+      throw new Error('Every product needs a quantity and target amount greater than zero');
+    }
+    const product = productsById.get(item.productId);
+    return {
+      productId: product.id,
+      productName: product.name,
+      quantity,
+      targetAmount
+    };
+  });
+};
+
+/** GET product-wise secondary targets. */
+const getSecondarySalesTargets = async (req, res) => {
+  try {
+    const models = getModels(req);
+    const { targetMonth, targetYear = new Date().getFullYear(), userId, search } = req.query;
+    const where = {};
+    if (targetMonth) where.target_month = parseInt(targetMonth, 10);
+    if (targetYear) where.target_year = parseInt(targetYear, 10);
+    if (userId) where.user_id = userId;
+
+    const records = await models.SecondarySalesTarget.findAll({
+      where,
+      include: [{
+        model: models.User,
+        as: 'secondarySalesTargetUser',
+        attributes: ['id', 'name', 'employee_code', 'role']
+      }],
+      order: [['target_year', 'DESC'], ['target_month', 'DESC'], ['created_at', 'DESC']]
+    });
+
+    const normalizedSearch = String(search || '').trim().toLowerCase();
+    const data = records.map(record => {
+      const row = record.toJSON();
+      return {
+        id: row.id,
+        userId: row.user_id,
+        user: row.secondarySalesTargetUser ? {
+          id: row.secondarySalesTargetUser.id,
+          name: row.secondarySalesTargetUser.name,
+          employeeCode: row.secondarySalesTargetUser.employee_code,
+          role: row.secondarySalesTargetUser.role
+        } : null,
+        targetMonth: row.target_month,
+        targetYear: row.target_year,
+        completionDeadline: row.completion_deadline,
+        items: row.items || [],
+        totalQuantity: Number(row.total_quantity || 0),
+        targetAmount: Number(row.target_amount || 0),
+        notes: row.notes || ''
+      };
+    }).filter(row => !normalizedSearch || [
+      row.user?.name,
+      row.user?.employeeCode,
+      row.user?.role,
+      ...row.items.map(item => item.productName)
+    ].some(value => String(value || '').toLowerCase().includes(normalizedSearch)));
+
+    res.json({ success: true, data });
+  } catch (error) {
+    console.error('Get secondary sales targets error:', error);
+    res.status(500).json({ success: false, message: error.message || 'Unable to load secondary targets' });
+  }
+};
+
+/** GET product-wise secondary targets for the currently logged-in user only. */
+const getMySecondarySalesTargets = async (req, res) => {
+  try {
+    const models = getModels(req);
+    const { targetMonth, targetYear = new Date().getFullYear() } = req.query;
+    const where = { user_id: req.user.id };
+    if (targetMonth) where.target_month = parseInt(targetMonth, 10);
+    if (targetYear) where.target_year = parseInt(targetYear, 10);
+
+    const records = await models.SecondarySalesTarget.findAll({
+      where,
+      attributes: ['id', 'target_month', 'target_year', 'completion_deadline', 'items', 'total_quantity', 'target_amount', 'notes', 'created_at'],
+      order: [['target_year', 'DESC'], ['target_month', 'DESC']]
+    });
+
+    res.json({
+      success: true,
+      data: records.map(record => {
+        const row = record.toJSON();
+        return {
+          id: row.id,
+          targetMonth: row.target_month,
+          targetYear: row.target_year,
+          completionDeadline: row.completion_deadline,
+          items: row.items || [],
+          totalQuantity: Number(row.total_quantity || 0),
+          targetAmount: Number(row.target_amount || 0),
+          notes: row.notes || '',
+          createdAt: row.created_at
+        };
+      })
+    });
+  } catch (error) {
+    console.error('Get my secondary sales targets error:', error);
+    res.status(500).json({ success: false, message: error.message || 'Unable to load your secondary targets' });
+  }
+};
+
+/** Create (or replace the same user's same-period) product-wise secondary target. */
+const createSecondarySalesTarget = async (req, res) => {
+  const sequelize = getSequelize(req);
+  const models = getModels(req);
+  const transaction = await sequelize.transaction();
+  try {
+    if (!isTargetAdmin(req)) {
+      await transaction.rollback();
+      return res.status(403).json({ success: false, message: 'Access denied. Only Admin can assign secondary targets' });
+    }
+    const { userId, targetMonth, targetYear, completionDeadline, items, notes } = req.body;
+    const month = Number(targetMonth);
+    const year = Number(targetYear);
+    if (!userId || !Number.isInteger(month) || month < 1 || month > 12 || !Number.isInteger(year) || year < 2020 || !completionDeadline) {
+      await transaction.rollback();
+      return res.status(400).json({ success: false, message: 'User, month, year and deadline are required' });
+    }
+    const user = await models.User.findByPk(userId, { transaction });
+    if (!user) {
+      await transaction.rollback();
+      return res.status(400).json({ success: false, message: 'Selected user does not exist' });
+    }
+    const normalizedItems = await normalizeSecondaryItems(items, models, transaction);
+    const totalQuantity = normalizedItems.reduce((sum, item) => sum + item.quantity, 0);
+    const targetAmount = normalizedItems.reduce((sum, item) => sum + item.targetAmount, 0);
+    const existing = await models.SecondarySalesTarget.findOne({
+      where: { user_id: userId, target_month: month, target_year: year },
+      transaction
+    });
+    const values = {
+      completion_deadline: new Date(completionDeadline), items: normalizedItems,
+      total_quantity: totalQuantity, target_amount: targetAmount, notes: notes || '', updated_by: req.user.id
+    };
+    let target;
+    if (existing) {
+      await existing.update(values, { transaction });
+      target = existing;
+    } else {
+      target = await models.SecondarySalesTarget.create({
+        user_id: userId, target_month: month, target_year: year, created_by: req.user.id, ...values
+      }, { transaction });
+    }
+    await transaction.commit();
+    res.status(existing ? 200 : 201).json({ success: true, message: existing ? 'Secondary target updated successfully' : 'Secondary target assigned successfully', data: target });
+  } catch (error) {
+    await transaction.rollback();
+    console.error('Create secondary sales target error:', error);
+    res.status(400).json({ success: false, message: error.message || 'Unable to save secondary target' });
+  }
+};
+
+/** Edit a selected product-wise secondary target. */
+const updateSecondarySalesTarget = async (req, res) => {
+  const sequelize = getSequelize(req);
+  const models = getModels(req);
+  const transaction = await sequelize.transaction();
+  try {
+    if (!isTargetAdmin(req)) {
+      await transaction.rollback();
+      return res.status(403).json({ success: false, message: 'Access denied' });
+    }
+    const target = await models.SecondarySalesTarget.findByPk(req.params.id, { transaction });
+    if (!target) {
+      await transaction.rollback();
+      return res.status(404).json({ success: false, message: 'Secondary target not found' });
+    }
+    const { completionDeadline, items, notes } = req.body;
+    const values = { updated_by: req.user.id };
+    if (completionDeadline) values.completion_deadline = new Date(completionDeadline);
+    if (notes !== undefined) values.notes = notes;
+    if (items !== undefined) {
+      const normalizedItems = await normalizeSecondaryItems(items, models, transaction);
+      values.items = normalizedItems;
+      values.total_quantity = normalizedItems.reduce((sum, item) => sum + item.quantity, 0);
+      values.target_amount = normalizedItems.reduce((sum, item) => sum + item.targetAmount, 0);
+    }
+    await target.update(values, { transaction });
+    await transaction.commit();
+    res.json({ success: true, message: 'Secondary target updated successfully', data: target });
+  } catch (error) {
+    await transaction.rollback();
+    console.error('Update secondary sales target error:', error);
+    res.status(400).json({ success: false, message: error.message || 'Unable to update secondary target' });
+  }
+};
+
+const deleteSecondarySalesTarget = async (req, res) => {
+  try {
+    if (!isTargetAdmin(req)) return res.status(403).json({ success: false, message: 'Access denied' });
+    const models = getModels(req);
+    const target = await models.SecondarySalesTarget.findByPk(req.params.id);
+    if (!target) return res.status(404).json({ success: false, message: 'Secondary target not found' });
+    await target.destroy();
+    res.json({ success: true, message: 'Secondary target deleted successfully' });
+  } catch (error) {
+    console.error('Delete secondary sales target error:', error);
+    res.status(500).json({ success: false, message: error.message || 'Unable to delete secondary target' });
+  }
+};
+
 /**
  * Build sargable date range predicate on invoice_tracking.invoice_date so
  * PostgreSQL can use idx_invoice_tracking_date_status instead of scanning all rows.
@@ -1343,7 +1574,7 @@ const flattenHierarchyChildren = (children = [], depth = 0, out = [], visited = 
       depth,
       name: (child?.name || 'Team Member').trim(),
       employeeCode: child?.employeeCode || '',
-      role: child?.role || 'User',
+      role: child?.role || 'MSR',
       hqText: extractHoText(child?.headOffices, child?.stateName),
       targetAmount: tgt,
       achievedAmount: ach,
@@ -1691,6 +1922,11 @@ const sendSalesTargetWhatsApp = async (req, res) => {
 };
 
 module.exports = {
+  getSecondarySalesTargets,
+  getMySecondarySalesTargets,
+  createSecondarySalesTarget,
+  updateSecondarySalesTarget,
+  deleteSecondarySalesTarget,
   getAllSalesTargets,
   getSalesTargetById,
   createSalesTarget,

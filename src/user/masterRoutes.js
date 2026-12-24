@@ -529,7 +529,7 @@ router.get('/roles', authMiddleware, async (req, res) => {
             'Zonal Manager',
             'Area Manager',
             'Manager',
-            'User'
+            'MSR'
         ];
 
         res.json({

@@ -2,6 +2,7 @@
 const { Op } = require('sequelize');
 const defaultDb = require('../config/database');
 const { ensureOrderTables } = require('../config/ensureSyncSchema');
+const { isMsrRole } = require('../constants/roles');
 
 const getModels = (req) => req.db || (req.app && req.app.get('models')) || defaultDb;
 const getSequelize = (req) => req.tenantSequelize || (req.app && req.app.get('sequelize')) || defaultDb.sequelize;
@@ -95,7 +96,7 @@ const getAllOrders = async (req, res) => {
     const whereClause = {};
 
     // Regular field MRs see only their own orders; Admin-level users see all (or filtered by userId)
-    if (!isFullAccessUser(req.user) || req.user?.role === 'User') {
+    if (!isFullAccessUser(req.user) || isMsrRole(req.user?.role)) {
       whereClause.user_id = req.user.id;
     } else if (userId && userId !== 'all') {
       whereClause.user_id = userId;

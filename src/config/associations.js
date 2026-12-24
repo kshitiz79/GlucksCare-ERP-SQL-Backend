@@ -176,6 +176,10 @@ module.exports = (db) => {
   db.HeadOffice.hasMany(db.SalesTarget, { foreignKey: 'head_office_id', as: 'salesTargets' });
   db.SalesTarget.belongsTo(db.User, { foreignKey: 'created_by', as: 'salesTargetCreator' });
   db.SalesTarget.belongsTo(db.User, { foreignKey: 'updated_by', as: 'salesTargetUpdater' });
+  db.SecondarySalesTarget.belongsTo(db.User, { foreignKey: 'user_id', as: 'secondarySalesTargetUser' });
+  db.SecondarySalesTarget.belongsTo(db.User, { foreignKey: 'created_by', as: 'secondarySalesTargetCreator' });
+  db.SecondarySalesTarget.belongsTo(db.User, { foreignKey: 'updated_by', as: 'secondarySalesTargetUpdater' });
+  db.User.hasMany(db.SecondarySalesTarget, { foreignKey: 'user_id', as: 'secondarySalesTargets' });
 
 
   // DoctorVisit associations

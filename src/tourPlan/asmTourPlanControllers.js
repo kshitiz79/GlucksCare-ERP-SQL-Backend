@@ -11,6 +11,7 @@ const ALL_VALID_ROLES = [
   'Zonal Manager',
   'Area Manager',
   'Manager',
+  'MSR',
   'User',
   'Accounts',
   'Logistics'
@@ -628,10 +629,11 @@ const getAsmDateUsersOverview = async (req, res) => {
     const userHqMapping = new Map(); // userId -> Set of head_office_ids
     const allUserIdsSet = new Set();
 
-    // MSR is role 'User' / 'MSR'; ASM is manager (exclude targetUser.id)
+    // MSR is role 'MSR' / 'User'; ASM is manager (exclude targetUser.id)
+    const { isMsrRole } = require('../constants/roles');
     const msrRoleCondition = filterRole
-      ? { role: filterRole }
-      : { role: { [Op.in]: ['User', 'MSR'] } };
+      ? { role: isMsrRole(filterRole) ? { [Op.in]: ['MSR', 'User'] } : filterRole }
+      : { role: { [Op.in]: ['MSR', 'User'] } };
 
     // Direct HQ users (MSRs)
     const directUsers = await User.findAll({

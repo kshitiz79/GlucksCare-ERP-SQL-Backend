@@ -1,6 +1,7 @@
 const cloudinary = require('../config/cloudinary');
 const nodemailer = require('nodemailer');
 const jwt = require('jsonwebtoken');
+const { isMsrRole } = require('../constants/roles');
 
 // Helper function to upload image to Cloudinary
 const uploadToCloudinary = async (imageData, isBase64 = true) => {
@@ -44,7 +45,7 @@ const getAllExpenses = async (req, res) => {
       (typeof loggedInUser.role === 'string' && loggedInUser.role.toLowerCase().includes('admin'))
     );
 
-    if (!isFullAccessRole && loggedInUser?.role === 'User') {
+    if (!isFullAccessRole && isMsrRole(loggedInUser?.role)) {
       whereClause.user_id = loggedInUser.id;
     } else if (userId) {
       whereClause.user_id = userId;
@@ -338,8 +339,8 @@ const getExpenseById = async (req, res) => {
       });
     }
 
-    // Role-based authorization: regular users can only view their own expense
-    if (req.user && req.user.role === 'User' && expense.user_id !== req.user.id) {
+    // Role-based authorization: regular users (MSR) can only view their own expense
+    if (req.user && isMsrRole(req.user.role) && expense.user_id !== req.user.id) {
       return res.status(403).json({
         success: false,
         message: 'Access denied - you can only view your own expenses'
@@ -603,8 +604,8 @@ const updateExpense = async (req, res) => {
       });
     }
 
-    // Role-based authorization: regular users can only edit their own pending expense
-    if (req.user && req.user.role === 'User') {
+    // Role-based authorization: regular users (MSR) can only edit their own pending expense
+    if (req.user && isMsrRole(req.user.role)) {
       if (expense.user_id !== req.user.id) {
         return res.status(403).json({
           success: false,
@@ -861,8 +862,8 @@ const deleteExpense = async (req, res) => {
       });
     }
 
-    // Role-based authorization: regular users can only delete their own pending expense
-    if (req.user && req.user.role === 'User') {
+    // Role-based authorization: regular users (MSR) can only delete their own pending expense
+    if (req.user && isMsrRole(req.user.role)) {
       if (expense.user_id !== req.user.id) {
         return res.status(403).json({
           success: false,
@@ -903,7 +904,7 @@ const approveExpense = async (req, res) => {
     }
 
     // Role-based authorization: only admins and managers can approve expenses
-    if (req.user && req.user.role === 'User') {
+    if (req.user && isMsrRole(req.user.role)) {
       return res.status(403).json({
         success: false,
         message: 'Access denied - only admins and managers can approve expenses'
@@ -948,7 +949,7 @@ const rejectExpense = async (req, res) => {
     }
 
     // Role-based authorization: only admins and managers can reject expenses
-    if (req.user && req.user.role === 'User') {
+    if (req.user && isMsrRole(req.user.role)) {
       return res.status(403).json({
         success: false,
         message: 'Access denied - only admins and managers can reject expenses'

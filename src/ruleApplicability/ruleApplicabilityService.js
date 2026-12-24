@@ -185,7 +185,7 @@ class RuleApplicabilityService {
     finalApplicableUsers.forEach(u => {
       // Prefer friendly acronym or designation name
       let label = u.designation?.name || u.role;
-      if (label.includes('Medical Representative') || label === 'User') label = 'MR';
+      if (label.includes('Medical Representative') || label === 'User' || label === 'MSR') label = 'MSR';
       else if (label.includes('Area Manager') || label === 'Area Manager') label = 'ASM';
       else if (label.includes('Zonal Manager')) label = 'ZM';
       else if (label.includes('State Head')) label = 'State Head';

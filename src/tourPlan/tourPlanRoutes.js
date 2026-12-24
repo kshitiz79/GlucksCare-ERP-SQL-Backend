@@ -10,6 +10,7 @@ const {
   returnPlan,
   getPendingApprovals,
   getAllPlansAdmin,
+  getNonSubmittingUsersAdmin,
   getUsersAvailability,
   getIncomingCollaborations,
   getAcceptedCollaborations,
@@ -120,6 +121,7 @@ router.get('/admin/handshakes', getAdminHandshakeData);
 router.get('/pending-approvals', getPendingApprovals);
 router.get('/pending-change-requests', getPendingChangeRequests);
 router.get('/admin/all', adminAuth, getAllPlansAdmin);
+router.get('/admin/non-submissions', adminAuth, getNonSubmittingUsersAdmin);
 
 // Change request actions
 router.post('/day/:dayId/change-request', requestDayChange);

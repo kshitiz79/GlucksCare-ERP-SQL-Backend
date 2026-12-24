@@ -27,6 +27,7 @@ const ALL_VALID_ROLES = [
   'Zonal Manager',
   'Area Manager',
   'Manager',
+  'MSR',
   'User',
   'Accounts',
   'Logistics'
@@ -497,9 +498,10 @@ const getRsmHierarchyOverview = async (req, res) => {
         return ASM_LEVEL_ROLES.includes(u.role) || (msrToAsmMap.get(u.id) === targetRsmId);
       });
 
-      // MSRs: role === 'User' or non-manager roles
+      // MSRs: role === 'MSR' / 'User' or non-manager roles
       const hqMsrs = hqUsers.filter(u => {
-        return u.role === 'User' || (!ASM_LEVEL_ROLES.includes(u.role) && !RSM_LEVEL_ROLES.includes(u.role));
+        const r = String(u.role || '').trim().toLowerCase();
+        return r === 'msr' || r === 'user' || (!ASM_LEVEL_ROLES.includes(u.role) && !RSM_LEVEL_ROLES.includes(u.role));
       });
 
       // Track if any ASM under this HQ has an active work plan for dateStr

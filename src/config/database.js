@@ -68,6 +68,7 @@ const Stockist = require('../stockist/Stockist');
 const StockistAnnualTurnover = require('../stockistAnnualTurnover/StockistAnnualTurnover');
 const Product = require('../product/Product');
 const SalesTarget = require('../salesTarget/SalesTarget');
+const SecondarySalesTarget = require('../salesTarget/SecondarySalesTarget');
 
 const StopEvents = require('../stopEvents/StopEvents');
 const DoctorVisit = require('../doctorVisit/DoctorVisit');
@@ -131,7 +132,8 @@ const ThemeColor = require('../themeSetting/ThemeColor');
 const PartnerMrAssignment = require('../partnerBridge/PartnerMrAssignment');
 const Polygon = require('../polygon/Polygon');
 
-// Initialize models
+// Initialize models (share one MasterEditRequest instance so DoctorEditRequest inherits all associations)
+const masterEditRequestModel = MasterEditRequest(sequelize);
 const models = {
   User: User(sequelize),
   State: State(sequelize),
@@ -143,8 +145,8 @@ const models = {
   Shift: Shift(sequelize),
   Doctor: Doctor(sequelize),
   DoctorChangeLog: DoctorChangeLog(sequelize),
-  MasterEditRequest: MasterEditRequest(sequelize),
-  DoctorEditRequest: MasterEditRequest(sequelize),
+  MasterEditRequest: masterEditRequestModel,
+  DoctorEditRequest: masterEditRequestModel,
   InvestmentRequest: InvestmentRequest(sequelize),
   Sale: Sale(sequelize),
 
@@ -160,6 +162,7 @@ const models = {
   StockistAnnualTurnover: StockistAnnualTurnover(sequelize),
   Product: Product(sequelize),
   SalesTarget: SalesTarget(sequelize),
+  SecondarySalesTarget: SecondarySalesTarget(sequelize),
 
   StopEvents: StopEvents(sequelize),
   DoctorVisit: DoctorVisit(sequelize),

@@ -183,10 +183,11 @@ const getUsersByRole = async (req, res) => {
 
     const t0 = Date.now();
 
-    // Find users with the specified role
+    // Find users with the specified role (treat 'User' and 'MSR' equivalently)
+    const roleFilterCondition = isMsrRole(role) ? { [Op.in]: ['MSR', 'User'] } : role;
     const users = await User.findAll({
       where: {
-        role: role,
+        role: roleFilterCondition,
         is_active: true
       },
       attributes: { exclude: ['password_hash'] }, // Don't send password
@@ -245,6 +246,7 @@ const getUsersByRole = async (req, res) => {
       try {
         const { UserManager } = req.app.get('models');
         const { Op } = require('sequelize');
+const { isMsrRole, normalizeRole } = require('../constants/roles');
         const userManagersData = await UserManager.findAll({
           where: {
             [Op.or]: [
@@ -406,6 +408,7 @@ const getAllUsers = async (req, res) => {
     const { User, HeadOffice, OfflineBgTracking, Designation } = models;
     const sequelize = req.app.get('sequelize');
     const { Op } = require('sequelize');
+const { isMsrRole, normalizeRole } = require('../constants/roles');
 
     // Add pagination support
     const page = parseInt(req.query.page || '1', 10);
@@ -438,9 +441,9 @@ const getAllUsers = async (req, res) => {
       whereClause.is_active = false;
     }
 
-    // Add role filter if provided
+    // Add role filter if provided (treat 'User' and 'MSR' equivalently)
     if (roleFilter) {
-      whereClause.role = roleFilter;
+      whereClause.role = isMsrRole(roleFilter) ? { [Op.in]: ['MSR', 'User'] } : roleFilter;
     }
 
     // Add search filter if provided
@@ -1645,7 +1648,7 @@ const deleteUser = async (req, res) => {
           password_hash: 'na-system-user',
           mobile_number: '0000000000',
           gender: 'Male',
-          role: 'User',
+          role: 'MSR',
           is_active: false,
           email_verified: true,
           email_verified_at: new Date()
@@ -2448,8 +2451,8 @@ const registerUser = async (req, res) => {
       }
     });
 
-    // Set role from request or default to 'User'
-    userData.role = req.body.role || 'User';
+    // Set role from request or default to 'MSR'
+    userData.role = normalizeRole(req.body.role) || 'MSR';
     userData.email_verified = true;
     userData.email_verified_at = new Date();
     userData.is_active = true;
@@ -2699,6 +2702,7 @@ const forceLogoutByDevice = async (req, res) => {
 
     const sequelize = req.app.get('sequelize');
     const { Op } = require('sequelize');
+const { isMsrRole, normalizeRole } = require('../constants/roles');
     const models = req.app.get('models');
     const { UserDevice, User } = models;
 

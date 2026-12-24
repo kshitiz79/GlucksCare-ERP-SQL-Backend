@@ -4,7 +4,7 @@ const AuthRepository = require('./auth.repository');
 const JwtService = require('../../services/jwt.service');
 const OtpService = require('../../services/otp.service');
 const UserRepository = require('../../repositories/user.repository');
-const { validRoles } = require('../../constants/roles');
+const { validRoles, normalizeRole } = require('../../constants/roles');
 const { sequelize, HeadOffice } = require('../../config/database');
 
 const isUUID = (str) => {
@@ -140,7 +140,8 @@ class AuthService {
         if (!employeeCode) throw { statusCode: 400, message: 'Employee Code is required' };
         if (!gender) throw { statusCode: 400, message: 'Gender is required' };
 
-        if (role && !validRoles.includes(role)) {
+        const normalizedRole = normalizeRole(role) || 'MSR';
+        if (!validRoles.includes(normalizedRole)) {
             throw {
                 statusCode: 400,
                 message: `Invalid role. Must be one of: ${validRoles.join(', ')}`
@@ -270,7 +271,7 @@ class AuthService {
                 mobile_number: mobileNumber || phone,
                 head_office_id: (parsedHeadOffices && parsedHeadOffices.length > 0) ? (parsedHeadOffices[0] && isUUID(parsedHeadOffices[0]) ? parsedHeadOffices[0] : null) : validHeadOfficeId,
                 employee_code: employeeCode,
-                role,
+                role: normalizedRole,
                 gender,
                 salary_type: salaryType,
                 salary_amount: (salaryAmount && !isNaN(salaryAmount) && salaryAmount.toString().trim() !== '') ? parseFloat(salaryAmount) : null,

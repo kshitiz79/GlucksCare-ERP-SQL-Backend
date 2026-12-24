@@ -2,6 +2,11 @@ const express = require('express');
 const router = express.Router();
 const {
   getAllSalesTargets,
+  getSecondarySalesTargets,
+  getMySecondarySalesTargets,
+  createSecondarySalesTarget,
+  updateSecondarySalesTarget,
+  deleteSecondarySalesTarget,
   getSalesTargetById,
   createSalesTarget,
   updateSalesTarget,
@@ -28,6 +33,13 @@ router.get('/my-targets', authMiddleware, getMyTargets);
 
 // Get hierarchy tree
 router.get('/hierarchy', authMiddleware, getSalesTargetHierarchy);
+
+// Product-wise secondary sales targets. Keep these routes before /:id.
+router.get('/secondary', authMiddleware, getSecondarySalesTargets);
+router.get('/secondary/my-targets', authMiddleware, getMySecondarySalesTargets);
+router.post('/secondary', authMiddleware, createSecondarySalesTarget);
+router.put('/secondary/:id', authMiddleware, updateSecondarySalesTarget);
+router.delete('/secondary/:id', authMiddleware, deleteSecondarySalesTarget);
 
 // Get all sales targets (with filtering)
 router.get('/', authMiddleware, getAllSalesTargets);

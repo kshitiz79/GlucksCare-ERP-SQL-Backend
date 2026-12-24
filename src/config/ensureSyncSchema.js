@@ -484,6 +484,24 @@ async function ensureTenantSyncSchema(sequelize, options = {}) {
         ALTER TABLE sales_targets ADD COLUMN IF NOT EXISTS head_office_id UUID REFERENCES head_offices(id) ON DELETE CASCADE;
         ALTER TABLE sales_targets ALTER COLUMN user_id DROP NOT NULL;
         DELETE FROM sales_targets WHERE head_office_id IS NOT NULL AND user_id IS NOT NULL;
+
+        CREATE TABLE IF NOT EXISTS secondary_sales_targets (
+          id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+          user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          target_month INTEGER NOT NULL CHECK (target_month BETWEEN 1 AND 12),
+          target_year INTEGER NOT NULL CHECK (target_year >= 2020),
+          completion_deadline TIMESTAMP WITH TIME ZONE NOT NULL,
+          items JSONB NOT NULL DEFAULT '[]'::jsonb,
+          total_quantity DECIMAL(15, 2) NOT NULL DEFAULT 0 CHECK (total_quantity >= 0),
+          target_amount DECIMAL(15, 2) NOT NULL DEFAULT 0 CHECK (target_amount >= 0),
+          notes TEXT,
+          created_by UUID NOT NULL REFERENCES users(id),
+          updated_by UUID REFERENCES users(id),
+          created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+          updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+          CONSTRAINT secondary_sales_targets_user_period_key UNIQUE (user_id, target_month, target_year)
+        );
+        CREATE INDEX IF NOT EXISTS idx_secondary_sales_targets_period ON secondary_sales_targets (target_month, target_year);
       `).catch(() => {});
 
       // 3h. location_pings & offline_bg_tracking & company_devices & device_assignment_histories

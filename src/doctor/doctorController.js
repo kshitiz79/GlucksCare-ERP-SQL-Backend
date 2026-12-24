@@ -1270,7 +1270,7 @@ const getDoctorEditRequests = async (req, res) => {
         {
           model: User,
           as: 'requester',
-          attributes: ['id', 'name', 'email', 'role', 'phone', 'employee_code']
+          attributes: ['id', 'name', 'email', 'role', 'mobile_number', ['mobile_number', 'phone'], 'employee_code']
         },
         {
           model: User,

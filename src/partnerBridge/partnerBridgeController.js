@@ -25,10 +25,10 @@ const getPartnerBridgeData = async (req, res) => {
       order: [['name', 'ASC']]
     });
 
-    // 2. Fetch all Active MR Users (role === 'User' or designation Medical Representative)
+    // 2. Fetch all Active MR Users (role === 'MSR' / 'User' or designation Medical Representative)
     const mrsRaw = await User.findAll({
       where: {
-        role: { [Op.in]: ['User', 'MR', 'Medical Representative'] },
+        role: { [Op.in]: ['MSR', 'User', 'MR', 'Medical Representative'] },
         is_active: true
       },
       attributes: ['id', 'name', 'employee_code', 'email', 'mobile_number', 'role', 'head_office_id'],
