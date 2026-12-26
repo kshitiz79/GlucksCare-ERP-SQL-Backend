@@ -14,7 +14,7 @@ const {
 // Import authentication middleware
 const { authMiddleware } = require('../middleware/authMiddleware');
 
-User routes
+
 router.post('/check', authMiddleware, checkAppVersion); // Check app version
 
 // Admin routes
