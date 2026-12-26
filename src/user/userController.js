@@ -1,3 +1,6 @@
+const { Op } = require('sequelize');
+const { isMsrRole, normalizeRole } = require('../constants/roles');
+
 // Helper function to check if user is online (last location within 15 minutes)
 const isUserOnline = (lastTimestamp) => {
   if (!lastTimestamp) return false;
@@ -245,8 +248,6 @@ const getUsersByRole = async (req, res) => {
     if (userIds.length > 0) {
       try {
         const { UserManager } = req.app.get('models');
-        const { Op } = require('sequelize');
-const { isMsrRole, normalizeRole } = require('../constants/roles');
         const userManagersData = await UserManager.findAll({
           where: {
             [Op.or]: [
@@ -407,8 +408,6 @@ const getAllUsers = async (req, res) => {
     const models = req.app.get('models');
     const { User, HeadOffice, OfflineBgTracking, Designation } = models;
     const sequelize = req.app.get('sequelize');
-    const { Op } = require('sequelize');
-const { isMsrRole, normalizeRole } = require('../constants/roles');
 
     // Add pagination support
     const page = parseInt(req.query.page || '1', 10);
@@ -1301,13 +1300,12 @@ const updateUser = async (req, res) => {
 
           // 2. Create new managers of type 'manager'
           if (Array.isArray(req.body.managers) && req.body.managers.length > 0) {
-            const managerRecords = req.body.managers
-              .filter(mId => mId && isUUID(mId))
-              .map(managerId => ({
-                user_id: user.id,
-                manager_id: managerId,
-                manager_type: 'manager'
-              }));
+            const uniqueManagerIds = [...new Set(req.body.managers.filter(mId => mId && isUUID(mId) && mId !== user.id))];
+            const managerRecords = uniqueManagerIds.map(managerId => ({
+              user_id: user.id,
+              manager_id: managerId,
+              manager_type: 'manager'
+            }));
             if (managerRecords.length > 0) {
               await UserManager.bulkCreate(managerRecords, { transaction });
             }
@@ -1366,13 +1364,12 @@ const updateUser = async (req, res) => {
 
           // 2. Create new records for assigned subordinates
           if (Array.isArray(req.body.subordinates) && req.body.subordinates.length > 0) {
-            const subordinateRecords = req.body.subordinates
-              .filter(sId => sId && isUUID(sId))
-              .map(subId => ({
-                user_id: subId,
-                manager_id: user.id,
-                manager_type: 'manager'
-              }));
+            const uniqueSubIds = [...new Set(req.body.subordinates.filter(sId => sId && isUUID(sId) && sId !== user.id))];
+            const subordinateRecords = uniqueSubIds.map(subId => ({
+              user_id: subId,
+              manager_id: user.id,
+              manager_type: 'manager'
+            }));
             if (subordinateRecords.length > 0) {
               await UserManager.bulkCreate(subordinateRecords, { transaction });
             }
@@ -2701,8 +2698,6 @@ const forceLogoutByDevice = async (req, res) => {
     }
 
     const sequelize = req.app.get('sequelize');
-    const { Op } = require('sequelize');
-const { isMsrRole, normalizeRole } = require('../constants/roles');
     const models = req.app.get('models');
     const { UserDevice, User } = models;
 

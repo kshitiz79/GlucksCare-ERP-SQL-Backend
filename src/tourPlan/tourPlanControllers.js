@@ -811,12 +811,20 @@ const getAllPlansAdmin = async (req, res) => {
   }
 };
 
+const getTourPlanLevel = (roleStr) => {
+  const r = String(roleStr || '').trim().toLowerCase();
+  if (['national head', 'state head', 'zonal manager'].includes(r)) return 'RSM';
+  if (['area manager', 'manager'].includes(r)) return 'ASM';
+  return 'MSR';
+};
+
 // GET active users who have not submitted a tour plan for a selected month.
 // Draft and returned plans are intentionally included: neither has been submitted.
 const getNonSubmittingUsersAdmin = async (req, res) => {
   try {
     const models = getModels(req);
-    const { User, TourPlan } = models;
+    const sequelize = getSequelize(req);
+    const { User, TourPlan, UserManager } = models;
     const month = Number(req.query.month || new Date().getMonth() + 1);
     const year = Number(req.query.year || new Date().getFullYear());
     if (!Number.isInteger(month) || month < 1 || month > 12 || !Number.isInteger(year) || year < 2020) {
@@ -833,7 +841,7 @@ const getNonSubmittingUsersAdmin = async (req, res) => {
       'MSR',
       'User'
     ];
-    const [activeUsers, plans] = await Promise.all([
+    const [activeUsers, plans, allUsersForMgr, managerLinks] = await Promise.all([
       User.findAll({
         where: { is_active: true, role: { [Op.in]: eligibleRoles } },
         attributes: ['id', 'name', 'email', 'role', 'employee_code'],
@@ -842,8 +850,31 @@ const getNonSubmittingUsersAdmin = async (req, res) => {
       TourPlan.findAll({
         where: { month, year },
         attributes: ['user_id', 'status', 'updated_at', 'created_at']
-      })
+      }),
+      User.findAll({
+        attributes: ['id', 'name', 'role'],
+        raw: true
+      }).catch(() => []),
+      UserManager
+        ? UserManager.findAll({ attributes: ['user_id', 'manager_id'], raw: true }).catch(() => [])
+        : sequelize
+          ? sequelize.query('SELECT user_id, manager_id FROM user_managers', { type: sequelize.QueryTypes.SELECT }).catch(() => [])
+          : Promise.resolve([])
     ]);
+
+    const userLookup = new Map();
+    allUsersForMgr.forEach((u) => {
+      userLookup.set(String(u.id), { name: u.name, role: u.role });
+    });
+
+    const primaryManagerByUser = new Map();
+    managerLinks.forEach((link) => {
+      const uid = String(link.user_id);
+      const mgr = userLookup.get(String(link.manager_id));
+      if (mgr && !primaryManagerByUser.has(uid)) {
+        primaryManagerByUser.set(uid, mgr);
+      }
+    });
 
     // A user is counted as submitted when any plan for this period is Submitted or Approved.
     const plansByUser = new Map();
@@ -854,17 +885,46 @@ const getNonSubmittingUsersAdmin = async (req, res) => {
       plansByUser.set(row.user_id, current);
     });
 
+    let pendingApprovalUsers = 0;
+    let approvedUsers = 0;
+    const complianceByLevel = {
+      MSR: { expected: 0, submitted: 0, pendingApproval: 0, approved: 0, defaulters: 0 },
+      ASM: { expected: 0, submitted: 0, pendingApproval: 0, approved: 0, defaulters: 0 },
+      RSM: { expected: 0, submitted: 0, pendingApproval: 0, approved: 0, defaulters: 0 }
+    };
+
     const data = activeUsers.map(user => {
+      const level = getTourPlanLevel(user.role);
+      complianceByLevel[level].expected += 1;
+
       const userPlans = plansByUser.get(user.id) || [];
-      const submitted = userPlans.some(plan => ['Submitted', 'Approved'].includes(plan.status));
-      if (submitted) return null;
+      const isApproved = userPlans.some(plan => plan.status === 'Approved');
+      const isPendingApproval = !isApproved && userPlans.some(plan => plan.status === 'Submitted');
+      if (isApproved) {
+        approvedUsers += 1;
+        complianceByLevel[level].submitted += 1;
+        complianceByLevel[level].approved += 1;
+        return null;
+      }
+      if (isPendingApproval) {
+        pendingApprovalUsers += 1;
+        complianceByLevel[level].submitted += 1;
+        complianceByLevel[level].pendingApproval += 1;
+        return null;
+      }
+
+      complianceByLevel[level].defaulters += 1;
       const mostRecentPlan = [...userPlans].sort((a, b) => new Date(b.updatedAt || b.updated_at || b.createdAt || b.created_at) - new Date(a.updatedAt || a.updated_at || a.createdAt || a.created_at))[0];
+      const mgr = primaryManagerByUser.get(String(user.id)) || null;
       return {
         id: user.id,
         name: user.name,
         email: user.email,
         role: user.role,
+        level,
         employeeCode: user.employee_code,
+        managerName: mgr?.name || null,
+        managerRole: mgr?.role || null,
         planStatus: mostRecentPlan?.status || 'Not Created',
         lastUpdatedAt: mostRecentPlan?.updatedAt || mostRecentPlan?.updated_at || mostRecentPlan?.createdAt || mostRecentPlan?.created_at || null
       };
@@ -877,7 +937,10 @@ const getNonSubmittingUsersAdmin = async (req, res) => {
       summary: {
         activeUsers: activeUsers.length,
         submittedUsers: activeUsers.length - data.length,
-        notSubmittedUsers: data.length
+        pendingApprovalUsers,
+        approvedUsers,
+        notSubmittedUsers: data.length,
+        complianceByLevel
       },
       data
     });
