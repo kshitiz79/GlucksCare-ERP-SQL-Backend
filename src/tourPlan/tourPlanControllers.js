@@ -597,15 +597,25 @@ const returnPlan = async (req, res) => {
 // GET pending approvals for the manager
 const getPendingApprovals = async (req, res) => {
   try {
-    const models = req.app.get('models');
+    const models = getModels(req);
     if (!models || !models.TourPlan) {
       throw new Error('Required models are not available');
     }
     const { TourPlan, TourPlanDay, User, Beat } = models;
 
-    // Get list of roles junior to the current user
-    const approverRank = ROLE_HIERARCHY[req.user.role] || 0;
-    const juniorRolesList = Object.keys(ROLE_HIERARCHY).filter(role => ROLE_HIERARCHY[role] < approverRank);
+    // Case-insensitive lookup for current user's role rank
+    const normalizedRole = String(req.user?.role || '').trim().toLowerCase();
+    const matchedKey = Object.keys(ROLE_HIERARCHY).find(
+      (k) => k.toLowerCase() === normalizedRole
+    );
+    const approverRank = matchedKey ? ROLE_HIERARCHY[matchedKey] : 0;
+    const juniorRolesList = Object.keys(ROLE_HIERARCHY).filter(
+      (role) => ROLE_HIERARCHY[role] < approverRank
+    );
+
+    if (juniorRolesList.length === 0) {
+      return res.json({ success: true, data: [] });
+    }
 
     const plans = await TourPlan.findAll({
       where: { status: 'Submitted' },
