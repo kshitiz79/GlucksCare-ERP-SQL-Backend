@@ -648,16 +648,73 @@ const getPendingApprovals = async (req, res) => {
   }
 };
 
-// GET all tour plans (Admin only)
+// GET all tour plans (Admin only) — supports optional ?lean=true&month=&year= for fast dashboard views
 const getAllPlansAdmin = async (req, res) => {
   try {
-    const models = req.app.get('models');
+    const models = getModels(req);
     if (!models || !models.TourPlan) {
       throw new Error('Required models are not available');
     }
     const { TourPlan, TourPlanDay, User, Beat } = models;
+    const isLean = req.query.lean === 'true';
+    const where = {};
+    const month = parseInt(req.query.month, 10);
+    const year = parseInt(req.query.year, 10);
+    if (Number.isInteger(month) && month >= 1 && month <= 12) where.month = month;
+    if (Number.isInteger(year) && year >= 2020) where.year = year;
+
+    if (isLean) {
+      const plans = await TourPlan.findAll({
+        where,
+        attributes: ['id', 'user_id', 'month', 'year', 'status', 'created_at', 'updated_at'],
+        include: [
+          {
+            model: User,
+            as: 'user',
+            attributes: ['id', 'name', 'role', 'employee_code', 'email']
+          }
+        ],
+        order: [
+          ['year', 'DESC'],
+          ['month', 'DESC'],
+          ['updated_at', 'DESC']
+        ]
+      });
+
+      const daysCountByPlan = {};
+      if (plans.length > 0 && TourPlanDay) {
+        try {
+          const sequelize = TourPlanDay.sequelize;
+          const planIds = plans.map((p) => p.id);
+          const counts = await TourPlanDay.findAll({
+            where: { tour_plan_id: planIds },
+            attributes: ['tour_plan_id', [sequelize.fn('COUNT', sequelize.col('id')), 'days_count']],
+            group: ['tour_plan_id'],
+            raw: true
+          });
+          counts.forEach((c) => {
+            daysCountByPlan[c.tour_plan_id] = parseInt(c.days_count, 10) || 0;
+          });
+        } catch {
+          // Non-critical count optimization
+        }
+      }
+
+      const leanData = plans.map((p) => {
+        const row = p.toJSON();
+        row.daysCount = daysCountByPlan[row.id] || 0;
+        return row;
+      });
+
+      return res.json({
+        success: true,
+        lean: true,
+        data: leanData
+      });
+    }
 
     const plans = await TourPlan.findAll({
+      where,
       include: [
         {
           model: User,
@@ -709,10 +766,18 @@ const getNonSubmittingUsersAdmin = async (req, res) => {
     }
 
     const { Op } = require('sequelize');
-    const excludedRoles = ['Super Admin', 'Admin', 'Opps Team'];
+    const eligibleRoles = [
+      'National Head',
+      'State Head',
+      'Zonal Manager',
+      'Area Manager',
+      'Manager',
+      'MSR',
+      'User'
+    ];
     const [activeUsers, plans] = await Promise.all([
       User.findAll({
-        where: { is_active: true, role: { [Op.notIn]: excludedRoles } },
+        where: { is_active: true, role: { [Op.in]: eligibleRoles } },
         attributes: ['id', 'name', 'email', 'role', 'employee_code'],
         order: [['name', 'ASC']]
       }),
