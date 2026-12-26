@@ -594,36 +594,84 @@ const returnPlan = async (req, res) => {
   }
 };
 
-// GET pending approvals for the manager
+// GET pending approvals:
+// - Admin / Super Admin / Opps Team: ALL users' Submitted tour plans
+// - All other roles: ONLY direct & indirect subordinates under req.user.id
+//   in the Role Management hierarchy tree (user_managers table)
 const getPendingApprovals = async (req, res) => {
   try {
     const models = getModels(req);
+    const sequelize = getSequelize(req);
     if (!models || !models.TourPlan) {
       throw new Error('Required models are not available');
     }
-    const { TourPlan, TourPlanDay, User, Beat } = models;
+    const { TourPlan, TourPlanDay, User, Beat, UserManager } = models;
+    const { Op } = require('sequelize');
 
-    // Case-insensitive lookup for current user's role rank
     const normalizedRole = String(req.user?.role || '').trim().toLowerCase();
-    const matchedKey = Object.keys(ROLE_HIERARCHY).find(
-      (k) => k.toLowerCase() === normalizedRole
-    );
-    const approverRank = matchedKey ? ROLE_HIERARCHY[matchedKey] : 0;
-    const juniorRolesList = Object.keys(ROLE_HIERARCHY).filter(
-      (role) => ROLE_HIERARCHY[role] < approverRank
-    );
+    const isAdminViewer = ['admin', 'super admin', 'super_admin', 'superadmin', 'opps team', 'opps_team'].includes(normalizedRole);
 
-    if (juniorRolesList.length === 0) {
-      return res.json({ success: true, data: [] });
+    const planWhere = { status: 'Submitted' };
+
+    if (!isAdminViewer) {
+      const currentUserId = String(req.user?.id || '');
+      if (!currentUserId) {
+        return res.json({ success: true, data: [] });
+      }
+
+      // Load reporting edges from user_managers (source of truth for /admin-dashboard/role-management)
+      let edges = [];
+      if (UserManager) {
+        edges = await UserManager.findAll({
+          attributes: ['user_id', 'manager_id'],
+          raw: true
+        });
+      } else if (sequelize) {
+        edges = await sequelize.query(
+          'SELECT user_id, manager_id FROM user_managers',
+          { type: sequelize.QueryTypes.SELECT }
+        );
+      }
+
+      const childrenByManager = new Map();
+      edges.forEach((edge) => {
+        if (!edge.manager_id || !edge.user_id) return;
+        const mgrId = String(edge.manager_id);
+        const subId = String(edge.user_id);
+        if (!childrenByManager.has(mgrId)) childrenByManager.set(mgrId, []);
+        childrenByManager.get(mgrId).push(subId);
+      });
+
+      // BFS to gather all direct & indirect subordinates (cycle-safe)
+      const visited = new Set([currentUserId]);
+      const queue = [currentUserId];
+      const subordinateIds = [];
+
+      while (queue.length > 0) {
+        const mgrId = queue.shift();
+        const children = childrenByManager.get(mgrId) || [];
+        for (const childId of children) {
+          if (!visited.has(childId)) {
+            visited.add(childId);
+            subordinateIds.push(childId);
+            queue.push(childId);
+          }
+        }
+      }
+
+      if (subordinateIds.length === 0) {
+        return res.json({ success: true, data: [] });
+      }
+
+      planWhere.user_id = { [Op.in]: subordinateIds };
     }
 
     const plans = await TourPlan.findAll({
-      where: { status: 'Submitted' },
+      where: planWhere,
       include: [
         {
           model: User,
           as: 'user',
-          where: { role: juniorRolesList },
           attributes: ['id', 'name', 'role', 'employee_code']
         },
         {
