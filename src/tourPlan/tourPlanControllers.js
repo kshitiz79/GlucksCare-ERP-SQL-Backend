@@ -1206,8 +1206,8 @@ const respondToCollaboration = async (req, res) => {
       });
     }
 
-    const models = req.app.get('models');
-    const sequelize = req.app.get('sequelize');
+    const models = getModels(req);
+    const sequelize = getSequelize(req);
     const { TourPlanDay, TourPlan, User } = models;
     const { Op } = require('sequelize');
 
@@ -1868,8 +1868,8 @@ const performJointWorkHandshake = async (req, res) => {
       });
     }
 
-    const models = req.app.get('models');
-    const sequelize = req.app.get('sequelize');
+    const models = getModels(req);
+    const sequelize = getSequelize(req);
     const { TourPlanDay, TourPlan, User } = models;
 
     const day = await TourPlanDay.findByPk(dayId, {

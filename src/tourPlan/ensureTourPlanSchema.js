@@ -118,6 +118,12 @@ async function ensureTourPlanSchema(sequelize, force = false) {
     await sequelize.query("ALTER TABLE tour_plan_days ADD COLUMN IF NOT EXISTS last_updated_at TIMESTAMP WITH TIME ZONE;").catch(() => {});
     await sequelize.query("ALTER TABLE tour_plan_days ADD COLUMN IF NOT EXISTS edit_history JSONB DEFAULT '[]'::jsonb;").catch(() => {});
 
+    // Ensure chk_collaboration_status allows 'Partially Accepted' (for multi-user joint work)
+    try {
+      await sequelize.query("ALTER TABLE tour_plan_days DROP CONSTRAINT IF EXISTS chk_collaboration_status;");
+      await sequelize.query("ALTER TABLE tour_plan_days ADD CONSTRAINT chk_collaboration_status CHECK (collaboration_status IN ('None', 'Pending', 'Accepted', 'Rejected', 'Partially Accepted'));");
+    } catch (e) {}
+
     // Try adding foreign keys if possible
     try {
       await sequelize.query("ALTER TABLE tour_plan_days ADD CONSTRAINT fk_tpd_head_office FOREIGN KEY (head_office_id) REFERENCES head_offices(id) ON DELETE SET NULL;");
