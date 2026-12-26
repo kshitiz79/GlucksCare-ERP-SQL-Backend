@@ -334,6 +334,13 @@ module.exports = (db) => {
   // Inventory associations
   db.InventoryItem.hasMany(db.UserInventory, { foreignKey: 'inventory_item_id', as: 'userInventories' });
   db.UserInventory.belongsTo(db.InventoryItem, { foreignKey: 'inventory_item_id', as: 'inventoryItem' });
+
+  if (db.InventoryBatch) {
+    db.InventoryItem.hasMany(db.InventoryBatch, { foreignKey: 'inventory_item_id', as: 'batches' });
+    db.InventoryBatch.belongsTo(db.InventoryItem, { foreignKey: 'inventory_item_id', as: 'inventoryItem' });
+    db.Product.hasMany(db.InventoryBatch, { foreignKey: 'product_id', as: 'batches' });
+    db.InventoryBatch.belongsTo(db.Product, { foreignKey: 'product_id', as: 'product' });
+  }
   
   db.User.hasMany(db.UserInventory, { foreignKey: 'user_id', as: 'userInventories' });
   db.UserInventory.belongsTo(db.User, { foreignKey: 'user_id', as: 'user' });

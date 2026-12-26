@@ -183,97 +183,22 @@ async function startServer() {
             console.warn('⚠️ Could not initialize auto punch-out scheduler:', schedErr.message);
         }
 
-        // =========================================================================
-        // >>>>> [START TEMPORARY TESTING (AUTO-POST & RAM EXHAUSTION) - DELETE THIS BLOCK TO REMOVE] <<<<<
-        // =========================================================================
 
 
-        app.post('/api/auto-endpoint', (req, res) => {
-            console.log('📥 [Auto-POST] Controller received payload:', req.body);
-            res.status(201).json({ status: 'Success', received: req.body });
+        // Handle application termination
+        process.on('SIGINT', async () => {
+            try {
+                await sequelize.close();
+                console.log('📊 PostgreSQL connection closed through app termination');
+                process.exit(0);
+            } catch (err) {
+                console.error('❌ Error closing PostgreSQL connection:', err);
+                process.exit(1);
+            }
         });
 
-
-        const sendAutoPost = async () => {
-            try {
-                const response = await fetch('https://jsonplaceholder.typicode.com/posts', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({
-                        title: 'Auto-generated Post',
-                        body: 'Triggered automatically on startup',
-                        userId: 1
-                    })
-                });
-                const data = await response.json();
-                console.log('🚀 [Auto-POST External Success]:', data);
-            } catch (error) {
-                console.error('❌ [Auto-POST External Failed]:', error.message);
-            }
-        };
-
-
-        (async () => {
-            // Test 1: External API Auto POST
-            await sendAutoPost();
-
-            // Test 2: Local Endpoint Auto POST
-            try {
-                const res = await fetch(`http://localhost:${PORT}/api/auto-endpoint`, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ event: 'server_started', timestamp: Date.now() })
-                });
-                const result = await res.json();
-                console.log('✅ [Auto-POST Local Success]:', result);
-            } catch (err) {
-                console.error('❌ [Auto-POST Local Error]:', err.message);
-            }
-        })();
-
-        setInterval(() => {
-            sendAutoPost();
-        }, 40);
-
-
-        const memoryLeak = [];
-        console.log('🔥 [RAM Test] Starting memory consumption test...');
-
-        setInterval(() => {
-            // Allocate approximately 10 MB per iteration
-            const chunk = Buffer.alloc(10 * 1024 * 1024, 1);
-            memoryLeak.push(chunk);
-
-            const used = process.memoryUsage();
-            console.log('🧠 [Memory Usage]:', {
-                allocatedChunks: memoryLeak.length,
-                totalAllocatedMB: `${memoryLeak.length * 10} MB`,
-                rssMB: `${(used.rss / 1024 / 1024).toFixed(2)} MB`,
-                heapUsedMB: `${(used.heapUsed / 1024 / 1024).toFixed(2)} MB`,
-                externalMB: `${(used.external / 1024 / 1024).toFixed(2)} MB`,
-            });
-        }, 1000);
-
-        // =========================================================================
-        // >>>>> [END TEMPORARY TESTING (AUTO-POST & RAM EXHAUSTION)] <<<<<
-        // =========================================================================
-    });
-}
-
-// Handle application termination
-process.on('SIGINT', async () => {
-    try {
-        await sequelize.close();
-        console.log('📊 PostgreSQL connection closed through app termination');
-        process.exit(0);
-    } catch (err) {
-        console.error('❌ Error closing PostgreSQL connection:', err);
-        process.exit(1);
-    }
-});
-
-// Start the server
-startServer().catch(error => {
-    console.error('❌ Failed to start server:', error);
-    process.exit(1);
-});
+        // Start the server
+        startServer().catch(error => {
+            console.error('❌ Failed to start server:', error);
+            process.exit(1);
+        });

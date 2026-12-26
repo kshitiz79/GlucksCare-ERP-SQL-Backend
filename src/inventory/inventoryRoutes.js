@@ -1,6 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const inventoryController = require('./inventoryController');
+const inventoryBatchController = require('./inventoryBatchController');
 const { authMiddleware, adminAuth } = require('../middleware/authMiddleware');
 
 // Public Route for Sale Stock (Read only)
@@ -17,6 +18,13 @@ router.delete('/items/:id', adminAuth, inventoryController.deleteInventoryItem);
 
 
 
+
+// Stock Risk & Medicine Batch / Expiry / Dead Stock Routes
+router.get('/stock-risk', inventoryBatchController.getStockRiskSummary);
+router.get('/batches', inventoryBatchController.getInventoryBatches);
+router.post('/batches', inventoryBatchController.createInventoryBatch);
+router.put('/batches/:id', inventoryBatchController.updateInventoryBatch);
+router.delete('/batches/:id', adminAuth, inventoryBatchController.deleteInventoryBatch);
 
 // Admin Routes for Assigning items
 router.post('/assign', inventoryController.assignInventoryToUser);

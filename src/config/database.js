@@ -113,6 +113,7 @@ const Bank = require('../bankMaster/Bank');
 const PartyExpense = require('../partyExpense/PartyExpense');
 const { Salt, Unit, StripSize, Hsn, Gst, PackSize } = require('../productMaster/ProductMasters');
 const InventoryItem = require('../inventory/InventoryItem');
+const InventoryBatch = require('../inventory/InventoryBatch');
 const UserInventory = require('../inventory/UserInventory');
 const Area = require('../area/Area');
 const Beat = require('../beat/Beat');
@@ -206,6 +207,7 @@ const models = {
   Gst: Gst(sequelize),
   PackSize: PackSize(sequelize),
   InventoryItem: InventoryItem(sequelize),
+  InventoryBatch: InventoryBatch(sequelize),
   UserInventory: UserInventory(sequelize),
   Purchase: Purchase(sequelize),
   PurchaseItem: PurchaseItem(sequelize),
