@@ -10,8 +10,6 @@ const {
   getUsersWithLocation,       // Returns active users along with latest location
   getUserLocationHistory,
 
-  getUserRouteData,
-  getAllUsersRouteData,
   getUserDailyDistances,      // Returns daily GPS-tracked distance in KM for a user
   getUserDayTimeline,
   getDevicesList,
@@ -38,9 +36,6 @@ router.delete('/devices/:deviceId', deleteDevice);
 router.post('/delete-device', deleteDevice);
 router.post('/devices/bulk-delete', bulkDeleteDevices);
 router.get('/admin/user-history/:userId', getUserLocationHistory);
-router.get('/route/all', getAllUsersRouteData);
-router.get('/route/:userId', getUserRouteData);
-router.get('/day/:userId', getUserRouteData);
 router.get('/user-daily-distance/:userId', getUserDailyDistances);
 
 router.get('/:id', getOfflineBgTrackingById);
