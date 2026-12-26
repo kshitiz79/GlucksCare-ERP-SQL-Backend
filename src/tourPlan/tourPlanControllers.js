@@ -718,7 +718,7 @@ const getNonSubmittingUsersAdmin = async (req, res) => {
       }),
       TourPlan.findAll({
         where: { month, year },
-        attributes: ['user_id', 'status', 'updatedAt', 'createdAt']
+        attributes: ['user_id', 'status', 'updated_at', 'created_at']
       })
     ]);
 

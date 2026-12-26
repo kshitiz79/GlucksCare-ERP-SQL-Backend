@@ -74,15 +74,15 @@ const getDcrAlerts = async (req, res) => {
     const [doctorVisits, chemistVisits, stockistVisits] = await Promise.all([
       DoctorVisit.findAll({
         where: dateWhere,
-        attributes: ['id', 'user_id', 'created_at', 'confirmed', 'visit_confirmed', 'latitude', 'longitude', 'visit_duration']
+        attributes: ['id', 'user_id', 'created_at', 'confirmed', 'latitude', 'longitude']
       }),
       ChemistVisit.findAll({
         where: dateWhere,
-        attributes: ['id', 'user_id', 'created_at', 'confirmed', 'visit_confirmed', 'latitude', 'longitude', 'visit_duration']
+        attributes: ['id', 'user_id', 'created_at', 'confirmed', 'latitude', 'longitude']
       }),
       StockistVisit.findAll({
         where: dateWhere,
-        attributes: ['id', 'user_id', 'created_at', 'confirmed', 'visit_confirmed', 'latitude', 'longitude', 'visit_duration']
+        attributes: ['id', 'user_id', 'created_at', 'confirmed', 'latitude', 'longitude']
       })
     ]);
 
