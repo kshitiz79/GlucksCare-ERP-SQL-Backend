@@ -1,5 +1,45 @@
 const { Op } = require('sequelize');
-const { isMsrRole, normalizeRole } = require('../constants/roles');
+const { isMsrRole, normalizeRole, validRoles } = require('../constants/roles');
+
+const ensuredRoleConstraintDbs = new WeakSet();
+
+const ensureUsersRoleConstraint = async (sequelize) => {
+  if (!sequelize || ensuredRoleConstraintDbs.has(sequelize)) return;
+  try {
+    const [rows] = await sequelize.query(`
+      SELECT pg_get_constraintdef(c.oid) AS def
+      FROM pg_constraint c
+      JOIN pg_class t ON c.conrelid = t.oid
+      WHERE t.relname = 'users'
+        AND c.conname = 'users_role_check'
+        AND pg_table_is_visible(t.oid)
+      LIMIT 1;
+    `);
+    const def = rows && rows[0] ? String(rows[0].def || '') : '';
+    const hasAllRoles = validRoles.every((r) => def.includes(`'${r}'`));
+    if (!rows || rows.length === 0 || !hasAllRoles) {
+      const rolesSql = validRoles.map((r) => `'${r.replace(/'/g, "''")}'`).join(', ');
+      await sequelize.query(`
+        DO $$
+        BEGIN
+          IF EXISTS (
+            SELECT 1 FROM pg_constraint c
+            JOIN pg_class t ON c.conrelid = t.oid
+            WHERE t.relname = 'users'
+              AND c.conname = 'users_role_check'
+              AND pg_table_is_visible(t.oid)
+          ) THEN
+            ALTER TABLE users DROP CONSTRAINT users_role_check;
+          END IF;
+          ALTER TABLE users ADD CONSTRAINT users_role_check CHECK (role IN (${rolesSql}));
+        END $$;
+      `);
+    }
+    ensuredRoleConstraintDbs.add(sequelize);
+  } catch (err) {
+    console.warn('Could not ensure users_role_check constraint:', err.message);
+  }
+};
 
 // Helper function to check if user is online (last location within 15 minutes)
 const isUserOnline = (lastTimestamp) => {
@@ -1016,6 +1056,7 @@ const createUser = async (req, res) => {
 
     // Start a transaction for user and address creation
     const sequelize = req.app.get('sequelize');
+    await ensureUsersRoleConstraint(sequelize);
     const { Address } = req.app.get('models');
     const transaction = await sequelize.transaction();
 
@@ -1232,6 +1273,7 @@ const updateUser = async (req, res) => {
 
     // Start a transaction for user and address update
     const sequelize = req.tenantSequelize || req.app.get('sequelize') || models.sequelize;
+    await ensureUsersRoleConstraint(sequelize);
     const transaction = await sequelize.transaction();
 
     try {
