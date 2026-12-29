@@ -35,6 +35,11 @@ const ExpenseSetting = (sequelize) => {
         min: 0
       }
     },
+    role_allowances: {
+      type: DataTypes.JSONB,
+      allowNull: false,
+      defaultValue: {}
+    },
     effective_date: {
       type: DataTypes.DATEONLY,
       allowNull: false,

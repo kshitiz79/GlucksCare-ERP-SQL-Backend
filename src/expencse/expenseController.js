@@ -505,10 +505,48 @@ const createExpense = async (req, res) => {
       });
     }
 
+const resolveRoleRates = (settings, userRole) => {
+  const base = {
+    rate_per_km: Number(settings?.rate_per_km ?? 2.40),
+    head_office_amount: Number(settings?.head_office_amount ?? 150),
+    ex_headquarters_amount: Number(settings?.ex_headquarters_amount ?? 175),
+    outside_head_office_amount: Number(settings?.outside_head_office_amount ?? 175)
+  };
+  const roleMap = settings?.role_allowances;
+  if (!roleMap || typeof roleMap !== 'object' || !userRole) return base;
+
+  const normalized = String(userRole).trim().toLowerCase();
+  const lookupCandidates = [String(userRole).trim()];
+  if (normalized === 'user') lookupCandidates.push('MSR');
+  if (normalized === 'area manager') lookupCandidates.push('ASM');
+  if (normalized === 'zonal manager') lookupCandidates.push('RSM');
+  if (normalized === 'state head') lookupCandidates.push('RSM');
+
+  const keyByLower = {};
+  Object.keys(roleMap).forEach((k) => {
+    keyByLower[String(k).trim().toLowerCase()] = k;
+  });
+
+  for (const cand of lookupCandidates) {
+    const matchedKey = keyByLower[cand.toLowerCase()];
+    if (matchedKey && roleMap[matchedKey] && typeof roleMap[matchedKey] === 'object') {
+      const override = roleMap[matchedKey];
+      return {
+        rate_per_km: override.rate_per_km !== undefined && override.rate_per_km !== null && override.rate_per_km !== '' ? Number(override.rate_per_km) : base.rate_per_km,
+        head_office_amount: override.head_office_amount !== undefined && override.head_office_amount !== null && override.head_office_amount !== '' ? Number(override.head_office_amount) : base.head_office_amount,
+        ex_headquarters_amount: override.ex_headquarters_amount !== undefined && override.ex_headquarters_amount !== null && override.ex_headquarters_amount !== '' ? Number(override.ex_headquarters_amount) : base.ex_headquarters_amount,
+        outside_head_office_amount: override.outside_head_office_amount !== undefined && override.outside_head_office_amount !== null && override.outside_head_office_amount !== '' ? Number(override.outside_head_office_amount) : base.outside_head_office_amount
+      };
+    }
+  }
+  return base;
+};
+
     // Calculate amount based on category
+    const effectiveRates = resolveRoleRates(settings, user?.role);
     let computedAmount = 0;
     let totalDistance = 0;
-    let ratePerKm = settings.rate_per_km || 2.40;
+    let ratePerKm = effectiveRates.rate_per_km;
 
     // Check if client explicitly provided an amount (trust client side value for all expenses, including 0.0)
     const hasExplicitAmount = req.body.amount !== undefined &&
@@ -529,13 +567,13 @@ const createExpense = async (req, res) => {
       totalDistance = travelDetails.reduce((sum, leg) => sum + (Number(leg.km) || 0), 0);
       computedAmount = totalDistance * ratePerKm;
     } else if (category === 'daily') {
-      // Auto-calculate for Daily Allowance
+      // Auto-calculate for Daily Allowance (role-based override with default fallback)
       if (dailyAllowanceType === 'headoffice') {
-        computedAmount = settings.head_office_amount || 150;
+        computedAmount = effectiveRates.head_office_amount;
       } else if (dailyAllowanceType === 'ex-headquarters') {
-        computedAmount = settings.ex_headquarters_amount || 175;
+        computedAmount = effectiveRates.ex_headquarters_amount;
       } else {
-        computedAmount = settings.outside_head_office_amount || 175;
+        computedAmount = effectiveRates.outside_head_office_amount;
       }
     }
 
@@ -1006,12 +1044,32 @@ const getExpenseSettings = async (req, res) => {
       });
     }
 
-    // Transform response to match frontend expectations
+    // Transform response to match frontend expectations (include role overrides)
+    const userRoleForRate = req.query.role || req.user?.role || null;
+    const rawRoleAllowances = settings.role_allowances || {};
+    const effective = userRoleForRate && rawRoleAllowances && typeof rawRoleAllowances === 'object'
+      ? (() => {
+          const norm = String(userRoleForRate).trim().toLowerCase();
+          const cands = [String(userRoleForRate).trim()];
+          if (norm === 'user') cands.push('MSR');
+          if (norm === 'area manager') cands.push('ASM');
+          if (norm === 'zonal manager' || norm === 'state head') cands.push('RSM');
+          const keyByLower = {};
+          Object.keys(rawRoleAllowances).forEach((k) => { keyByLower[String(k).trim().toLowerCase()] = k; });
+          for (const c of cands) {
+            const mk = keyByLower[c.toLowerCase()];
+            if (mk && rawRoleAllowances[mk]) return rawRoleAllowances[mk];
+          }
+          return null;
+        })()
+      : null;
+
     const transformedSettings = {
-      ratePerKm: settings.rate_per_km,
-      headOfficeAmount: settings.head_office_amount,
-      exHeadquartersAmount: settings.ex_headquarters_amount || 175,
-      outsideHeadOfficeAmount: settings.outside_head_office_amount,
+      ratePerKm: effective?.rate_per_km ?? settings.rate_per_km,
+      headOfficeAmount: effective?.head_office_amount ?? settings.head_office_amount,
+      exHeadquartersAmount: effective?.ex_headquarters_amount ?? (settings.ex_headquarters_amount || 175),
+      outsideHeadOfficeAmount: effective?.outside_head_office_amount ?? settings.outside_head_office_amount,
+      roleAllowances: rawRoleAllowances,
       effectiveDate: settings.effective_date
     };
 

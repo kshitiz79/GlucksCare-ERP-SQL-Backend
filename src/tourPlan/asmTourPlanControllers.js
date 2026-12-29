@@ -1018,9 +1018,23 @@ const saveAsmTourPlanDraft = async (req, res) => {
         const hqIds = Array.isArray(d.head_office_ids) ? d.head_office_ids : (hqId ? [hqId] : []);
         const normDayType = normalizeDayType(d.day_type);
 
-        // Co-work with RSM / Joint work user
-        const coworkUserId = d.co_work_with_user_id || d.rsm_user_id || d.joint_work_with_user_id || null;
-        const coworkUserIds = coworkUserId ? [coworkUserId] : (Array.isArray(d.joint_work_user_ids) ? d.joint_work_user_ids : []);
+        // Co-work with RSM / MSR / Joint work user(s)
+        const toCleanId = (v) => {
+          const s = typeof v === 'string' ? v.trim() : '';
+          return s || null;
+        };
+        const rsmOrCoworkId = toCleanId(d.co_work_with_user_id) || toCleanId(d.rsm_user_id) || null;
+        const msrUserId = toCleanId(d.msr_user_id) || toCleanId(d.msr_id) || toCleanId(d.user_id) || null;
+        const explicitJointId = toCleanId(d.joint_work_with_user_id) || null;
+        const rawJointIds = Array.isArray(d.joint_work_user_ids)
+          ? d.joint_work_user_ids.map(toCleanId).filter(Boolean)
+          : [];
+
+        const coworkUserIds = [
+          ...new Set([rsmOrCoworkId, msrUserId, explicitJointId, ...rawJointIds].filter(Boolean))
+        ];
+        const coworkUserId = rsmOrCoworkId || explicitJointId || msrUserId || null;
+        const jointWorkPrimaryId = msrUserId || explicitJointId || rsmOrCoworkId || null;
 
         const statuses = {};
         coworkUserIds.forEach(uid => {
@@ -1034,7 +1048,7 @@ const saveAsmTourPlanDraft = async (req, res) => {
           head_office_id: hqId,
           head_office_ids: hqIds,
           co_work_with_user_id: coworkUserId,
-          joint_work_with_user_id: coworkUserId,
+          joint_work_with_user_id: jointWorkPrimaryId,
           joint_work_user_ids: coworkUserIds,
           collaboration_statuses: coworkUserIds.length > 0 ? statuses : {},
           collaboration_status: coworkUserIds.length > 0 ? (d.collaboration_status || 'Pending') : 'None',
@@ -1152,16 +1166,35 @@ const updateAsmPlanDay = async (req, res) => {
       planDay.head_office_ids = req.body.head_office_ids;
     }
 
-    // Co-work with RSM / manager update
-    if (req.body.co_work_with_user_id !== undefined || req.body.rsm_user_id !== undefined) {
-      const coworkId = req.body.co_work_with_user_id || req.body.rsm_user_id || null;
+    // Co-work with RSM / manager / MSR update
+    if (
+      req.body.co_work_with_user_id !== undefined ||
+      req.body.rsm_user_id !== undefined ||
+      req.body.msr_id !== undefined ||
+      req.body.msr_user_id !== undefined ||
+      req.body.user_id !== undefined ||
+      req.body.joint_work_with_user_id !== undefined
+    ) {
+      const toCleanId = (v) => {
+        const s = typeof v === 'string' ? v.trim() : '';
+        return s || null;
+      };
+      const rsmOrCoworkId = toCleanId(req.body.co_work_with_user_id) || toCleanId(req.body.rsm_user_id) || null;
+      const msrUserId = toCleanId(req.body.msr_user_id) || toCleanId(req.body.msr_id) || toCleanId(req.body.user_id) || null;
+      const explicitJointId = toCleanId(req.body.joint_work_with_user_id) || null;
+      const mergedIds = [...new Set([rsmOrCoworkId, msrUserId, explicitJointId].filter(Boolean))];
+      const coworkId = rsmOrCoworkId || explicitJointId || msrUserId || null;
+      const jointPrimaryId = msrUserId || explicitJointId || rsmOrCoworkId || null;
+
       planDay.co_work_with_user_id = coworkId;
-      planDay.joint_work_with_user_id = coworkId;
-      planDay.joint_work_user_ids = coworkId ? [coworkId] : [];
-      planDay.collaboration_status = coworkId ? (req.body.collaboration_status || 'Pending') : 'None';
-      if (coworkId) {
-        const statuses = planDay.collaboration_statuses || {};
-        statuses[coworkId] = req.body.collaboration_status || 'Pending';
+      planDay.joint_work_with_user_id = jointPrimaryId;
+      planDay.joint_work_user_ids = mergedIds;
+      planDay.collaboration_status = mergedIds.length > 0 ? (req.body.collaboration_status || 'Pending') : 'None';
+      if (mergedIds.length > 0) {
+        const statuses = { ...(planDay.collaboration_statuses || {}) };
+        mergedIds.forEach((uid) => {
+          statuses[uid] = req.body.collaboration_status || statuses[uid] || 'Pending';
+        });
         planDay.collaboration_statuses = statuses;
       }
     }

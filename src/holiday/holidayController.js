@@ -1,6 +1,23 @@
 // Holiday Controller - PostgreSQL version adapted from MongoDB
 const { Op } = require('sequelize');
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const sanitizeStateIds = (input) => {
+  if (!Array.isArray(input)) return [];
+  return [...new Set(input.map((v) => String(v || '').trim()).filter((v) => UUID_RE.test(v)))];
+};
+
+const pad2 = (n) => String(n).padStart(2, '0');
+const getDateRange = (year, month) => {
+  const y = parseInt(year, 10);
+  if (month) {
+    const m = parseInt(month, 10);
+    const lastDay = new Date(y, m, 0).getDate();
+    return [`${y}-${pad2(m)}-01`, `${y}-${pad2(m)}-${pad2(lastDay)}`];
+  }
+  return [`${y}-01-01`, `${y}-12-31`];
+};
+
 /**
  * Get all holidays
  * GET /api/holidays
@@ -16,10 +33,13 @@ const getAllHolidays = async (req, res) => {
       endDate, 
       isActive,
       religion,
+      userState,
+      state,
       all
     } = req.query;
     
     let whereClause = {};
+    const andConditions = [];
     
     if (isActive !== undefined) {
       whereClause.is_active = isActive === 'true';
@@ -29,26 +49,33 @@ const getAllHolidays = async (req, res) => {
       whereClause.type = type;
     }
     
-    // Date filtering
-    if (year) {
-      const startOfYear = new Date(parseInt(year), 0, 1);
-      const endOfYear = new Date(parseInt(year), 11, 31);
-      whereClause.date = { [Op.between]: [startOfYear, endOfYear] };
-    } else if (month && year) {
-      const startOfMonth = new Date(parseInt(year), parseInt(month) - 1, 1);
-      const endOfMonth = new Date(parseInt(year), parseInt(month), 0);
-      whereClause.date = { [Op.between]: [startOfMonth, endOfMonth] };
+    // Date filtering (DATEONLY strings prevent UTC/IST day-shift bugs)
+    if (month && year) {
+      whereClause.date = { [Op.between]: getDateRange(year, month) };
+    } else if (year) {
+      whereClause.date = { [Op.between]: getDateRange(year) };
     } else if (startDate && endDate) {
       whereClause.date = {
-        [Op.between]: [new Date(startDate), new Date(endDate)]
+        [Op.between]: [String(startDate).slice(0, 10), String(endDate).slice(0, 10)]
       };
+    }
+
+    // Filter by state (matches empty applicable_states = Pan-India OR contains state UUID)
+    const targetState = userState || state;
+    if (all !== 'true' && targetState && UUID_RE.test(String(targetState))) {
+      andConditions.push({
+        [Op.or]: [
+          { applicable_states: { [Op.eq]: [] } },
+          { applicable_states: { [Op.is]: null } },
+          { applicable_states: { [Op.contains]: [String(targetState)] } }
+        ]
+      });
     }
     
     // Filter by religion based on user token or query parameter
     const targetReligion = religion || (req.user ? req.user.religion : null);
     if (all !== 'true' && targetReligion && targetReligion.toLowerCase() !== 'all') {
-      whereClause[Op.and] = whereClause[Op.and] || [];
-      whereClause[Op.and].push({
+      andConditions.push({
         [Op.or]: [
           { religion: 'All' },
           { religion: null },
@@ -56,6 +83,10 @@ const getAllHolidays = async (req, res) => {
           { religion: { [Op.iLike]: targetReligion } }
         ]
       });
+    }
+
+    if (andConditions.length > 0) {
+      whereClause[Op.and] = andConditions;
     }
     
     const holidays = await Holiday.findAll({
@@ -169,8 +200,10 @@ const createHoliday = async (req, res) => {
     holidayData.is_optional = holidayData.isOptional;
     holidayData.max_optional_takers = holidayData.maxOptionalTakers;
     holidayData.is_active = holidayData.isActive !== undefined ? holidayData.isActive : true;
-    holidayData.applicable_states = holidayData.applicableStates || [];
-    holidayData.applicable_roles = holidayData.applicableRoles || [];
+    holidayData.applicable_states = sanitizeStateIds(holidayData.applicableStates ?? holidayData.applicable_states);
+    holidayData.applicable_roles = Array.isArray(holidayData.applicableRoles ?? holidayData.applicable_roles)
+      ? (holidayData.applicableRoles ?? holidayData.applicable_roles)
+      : [];
     holidayData.religion = holidayData.religion || 'All';
     
     const holiday = await Holiday.create(holidayData);
@@ -238,7 +271,9 @@ const updateHoliday = async (req, res) => {
     if (updateData.isOptional !== undefined) updateData.is_optional = updateData.isOptional;
     if (updateData.maxOptionalTakers !== undefined) updateData.max_optional_takers = updateData.maxOptionalTakers;
     if (updateData.isActive !== undefined) updateData.is_active = updateData.isActive;
-    if (updateData.applicableStates !== undefined) updateData.applicable_states = updateData.applicableStates;
+    if (updateData.applicableStates !== undefined || updateData.applicable_states !== undefined) {
+      updateData.applicable_states = sanitizeStateIds(updateData.applicableStates ?? updateData.applicable_states);
+    }
     if (updateData.applicableRoles !== undefined) updateData.applicable_roles = updateData.applicableRoles;
     if (updateData.religion !== undefined) updateData.religion = updateData.religion || 'All';
     
@@ -332,54 +367,53 @@ const getHolidaysForCalendar = async (req, res) => {
     const { 
       year = new Date().getFullYear(),
       userState,
+      state,
       userRole,
       type,
       religion,
       all
     } = req.query;
     
-    const startOfYear = new Date(parseInt(year), 0, 1);
-    const endOfYear = new Date(parseInt(year), 11, 31);
-    
     let whereClause = {
       date: {
-        [Op.between]: [startOfYear, endOfYear]
+        [Op.between]: getDateRange(year)
       },
       is_active: true
     };
+    const andConditions = [];
     
     // Add type filter if provided
     if (type) {
       whereClause.type = type;
     }
     
-    // Add state filter if provided
-    if (userState) {
-      whereClause[Op.or] = [
-        { applicable_states: { [Op.eq]: [] } }, // No specific states (applies to all)
-        { applicable_states: { [Op.contains]: [userState] } }
-      ];
+    // Add state filter (empty/null applicable_states = Pan-India / All States)
+    const targetState = userState || state;
+    if (all !== 'true' && targetState && UUID_RE.test(String(targetState))) {
+      andConditions.push({
+        [Op.or]: [
+          { applicable_states: { [Op.eq]: [] } },
+          { applicable_states: { [Op.is]: null } },
+          { applicable_states: { [Op.contains]: [String(targetState)] } }
+        ]
+      });
     }
     
-    // Add role filter if provided
-    if (userRole) {
-      const orConditions = whereClause[Op.or] || [];
-      orConditions.push(
-        { applicable_roles: { [Op.eq]: [] } }, // No specific roles (applies to all)
-        { applicable_roles: { [Op.contains]: [userRole] } }
-      );
-      whereClause[Op.or] = orConditions;
+    // Add role filter (combined with AND against state & religion)
+    if (all !== 'true' && userRole) {
+      andConditions.push({
+        [Op.or]: [
+          { applicable_roles: { [Op.eq]: [] } },
+          { applicable_roles: { [Op.is]: null } },
+          { applicable_roles: { [Op.contains]: [userRole] } }
+        ]
+      });
     }
 
-    // Filter by religion based on user token or query parameter
+    // Filter by religion based on query parameter or user token
     const targetReligion = religion || (req.user ? req.user.religion : null);
     if (all !== 'true' && targetReligion && targetReligion.toLowerCase() !== 'all') {
-      whereClause[Op.and] = whereClause[Op.and] || [];
-      if (whereClause[Op.or]) {
-        whereClause[Op.and].push({ [Op.or]: whereClause[Op.or] });
-        delete whereClause[Op.or];
-      }
-      whereClause[Op.and].push({
+      andConditions.push({
         [Op.or]: [
           { religion: 'All' },
           { religion: null },
@@ -387,6 +421,10 @@ const getHolidaysForCalendar = async (req, res) => {
           { religion: { [Op.iLike]: targetReligion } }
         ]
       });
+    }
+
+    if (andConditions.length > 0) {
+      whereClause[Op.and] = andConditions;
     }
     
     const holidays = await Holiday.findAll({
@@ -401,10 +439,13 @@ const getHolidaysForCalendar = async (req, res) => {
       date: holiday.date,
       type: holiday.type,
       religion: holiday.religion || 'All',
+      applicableStates: Array.isArray(holiday.applicable_states) ? holiday.applicable_states : [],
+      applicableRoles: Array.isArray(holiday.applicable_roles) ? holiday.applicable_roles : [],
       description: holiday.description,
       color: holiday.color,
       isOptional: holiday.is_optional,
-      isRecurring: holiday.is_recurring
+      isRecurring: holiday.is_recurring,
+      recurringType: holiday.recurring_type || null
     }));
     
     res.json({
@@ -454,47 +495,39 @@ const checkHoliday = async (req, res) => {
     const { date } = req.params;
     const { userState, userRole, religion, all } = req.query;
     
-    const checkDate = new Date(date);
-    const startOfDay = new Date(checkDate);
-    startOfDay.setHours(0, 0, 0, 0);
-    
-    const endOfDay = new Date(checkDate);
-    endOfDay.setHours(23, 59, 59, 999);
-    
+    const checkDateStr = String(date).slice(0, 10);
     let whereClause = {
-      date: {
-        [Op.between]: [startOfDay, endOfDay]
-      },
+      date: checkDateStr,
       is_active: true
     };
+    const andConditions = [];
     
-    // Add state filter if provided
-    if (userState) {
-      whereClause[Op.or] = [
-        { applicable_states: { [Op.eq]: [] } }, // No specific states (applies to all)
-        { applicable_states: { [Op.contains]: [userState] } }
-      ];
+    // Add state filter (combined with AND)
+    if (all !== 'true' && userState && UUID_RE.test(String(userState))) {
+      andConditions.push({
+        [Op.or]: [
+          { applicable_states: { [Op.eq]: [] } },
+          { applicable_states: { [Op.is]: null } },
+          { applicable_states: { [Op.contains]: [String(userState)] } }
+        ]
+      });
     }
     
-    // Add role filter if provided
-    if (userRole) {
-      const orConditions = whereClause[Op.or] || [];
-      orConditions.push(
-        { applicable_roles: { [Op.eq]: [] } }, // No specific roles (applies to all)
-        { applicable_roles: { [Op.contains]: [userRole] } }
-      );
-      whereClause[Op.or] = orConditions;
+    // Add role filter (combined with AND)
+    if (all !== 'true' && userRole) {
+      andConditions.push({
+        [Op.or]: [
+          { applicable_roles: { [Op.eq]: [] } },
+          { applicable_roles: { [Op.is]: null } },
+          { applicable_roles: { [Op.contains]: [userRole] } }
+        ]
+      });
     }
 
     // Filter by religion based on user token or query parameter
     const targetReligion = religion || (req.user ? req.user.religion : null);
     if (all !== 'true' && targetReligion && targetReligion.toLowerCase() !== 'all') {
-      whereClause[Op.and] = whereClause[Op.and] || [];
-      if (whereClause[Op.or]) {
-        whereClause[Op.and].push({ [Op.or]: whereClause[Op.or] });
-        delete whereClause[Op.or];
-      }
-      whereClause[Op.and].push({
+      andConditions.push({
         [Op.or]: [
           { religion: 'All' },
           { religion: null },
@@ -502,6 +535,10 @@ const checkHoliday = async (req, res) => {
           { religion: { [Op.iLike]: targetReligion } }
         ]
       });
+    }
+
+    if (andConditions.length > 0) {
+      whereClause[Op.and] = andConditions;
     }
     
     const holidays = await Holiday.findAll({
@@ -511,13 +548,14 @@ const checkHoliday = async (req, res) => {
     res.json({
       success: true,
       data: {
-        date,
+        date: checkDateStr,
         isHoliday: holidays.length > 0,
         holidays: holidays.map(h => ({
           id: h.id,
           name: h.name,
           type: h.type,
           religion: h.religion || 'All',
+          applicableStates: Array.isArray(h.applicable_states) ? h.applicable_states : [],
           isOptional: h.is_optional
         }))
       }
