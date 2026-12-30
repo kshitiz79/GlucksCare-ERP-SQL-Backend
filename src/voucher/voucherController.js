@@ -730,20 +730,30 @@ exports.createVoucher = async (req, res) => {
     const advanceAmountGenerated = parseFloat(Math.max(0, totalFundsAvailable - totalAllocated).toFixed(2));
 
     // Auto-generate sequential unique Voucher Number: VCH-YYYYMMDD-XXXX
+    // Uses MAX numeric suffix (not COUNT) so deleting a voucher never causes unique-key collisions.
     const today = new Date();
     const datePrefix = `${today.getFullYear()}${String(today.getMonth() + 1).padStart(2, '0')}${String(today.getDate()).padStart(2, '0')}`;
     const prefix = `VCH-${datePrefix}`;
 
-    const countToday = await Voucher.count({
+    const existingToday = await Voucher.findAll({
       where: {
         voucher_number: {
           [Op.like]: `${prefix}-%`
         }
       },
+      attributes: ['voucher_number'],
+      raw: true,
       transaction: dbTransaction
     });
 
-    const nextSeq = String(countToday + 1).padStart(4, '0');
+    let maxSeq = 0;
+    existingToday.forEach((row) => {
+      const parts = String(row.voucher_number || '').split('-');
+      const num = parseInt(parts[parts.length - 1], 10);
+      if (Number.isFinite(num) && num > maxSeq) maxSeq = num;
+    });
+
+    const nextSeq = String(maxSeq + 1).padStart(4, '0');
     const voucherNumber = `${prefix}-${nextSeq}`;
 
     // 1. Create Voucher Record
