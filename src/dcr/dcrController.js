@@ -621,7 +621,19 @@ const getUserWiseVisits = async (req, res) => {
       }
     });
 
-    const userWiseList = Array.from(userVisitMap.values());
+    const excludedRolesSet = new Set([
+      'super admin', 'admin', 'super_admin', 'superadmin',
+      'administrator', 'opps team', 'opps_team', 'accounts', 'logistics'
+    ]);
+    const includeAllRoles = String(req.query.includeAllRoles || '').toLowerCase() === 'true';
+
+    let userWiseList = Array.from(userVisitMap.values());
+    if (!includeAllRoles && !user_id) {
+      userWiseList = userWiseList.filter((entry) => {
+        const roleNorm = String(entry.user?.role || '').trim().toLowerCase();
+        return !excludedRolesSet.has(roleNorm);
+      });
+    }
     userWiseList.sort((a, b) => {
       if (b.stats.confirmed_visits !== a.stats.confirmed_visits) {
         return b.stats.confirmed_visits - a.stats.confirmed_visits;
@@ -635,6 +647,31 @@ const getUserWiseVisits = async (req, res) => {
       return null;
     });
     const complianceTargetDate = dateEnd || dateStart;
+
+    const fieldUserIds = userWiseList.map((u) => u.user?.id).filter(Boolean);
+    const realOrdersByUser = new Map();
+    if (models.Order && fieldUserIds.length > 0) {
+      try {
+        const orderRows = await models.Order.findAll({
+          where: {
+            user_id: { [Op.in]: fieldUserIds },
+            order_date: { [Op.between]: [dateStart, dateEnd] },
+            status: { [Op.ne]: 'cancelled' }
+          },
+          attributes: ['user_id', 'total_amount'],
+          raw: true
+        });
+        orderRows.forEach((o) => {
+          const uid = String(o.user_id);
+          const prev = realOrdersByUser.get(uid) || { count: 0, value: 0 };
+          prev.count += 1;
+          prev.value += Number(o.total_amount) || 0;
+          realOrdersByUser.set(uid, prev);
+        });
+      } catch (ordErr) {
+        console.warn('Real orders lookup warning in getUserWiseVisits:', ordErr.message);
+      }
+    }
 
     userWiseList.forEach(item => {
       item.visits.sort((a, b) => {
@@ -650,20 +687,22 @@ const getUserWiseVisits = async (req, res) => {
         targetDate: complianceTargetDate
       });
 
-      // GPS accuracy: percentage of confirmed visits with valid (non-null, non-zero) coordinates
+      // GPS accuracy: percentage of confirmed visits with valid numeric non-zero coordinates
       const confirmedVisits = item.visits.filter(v => v.confirmed || v.visit_confirmed);
       const totalConfirmed = confirmedVisits.length;
       if (totalConfirmed > 0) {
-        const validGpsCount = confirmedVisits.filter(v =>
-          v.latitude && v.longitude &&
-          !(v.latitude === 0 && v.longitude === 0)
-        ).length;
+        const validGpsCount = confirmedVisits.filter((v) => {
+          const lat = Number(v.latitude);
+          const lng = Number(v.longitude);
+          return Number.isFinite(lat) && Number.isFinite(lng) && !(lat === 0 && lng === 0);
+        }).length;
+        item.gps_tracked_count = validGpsCount;
+        item.gps_total_confirmed = totalConfirmed;
         item.gps_accuracy = Math.round((validGpsCount / totalConfirmed) * 100);
-        // Fake GPS: visits with zero/null coordinates or exactly (0,0)
-        item.fake_gps_count = confirmedVisits.filter(v =>
-          !v.latitude || !v.longitude || (v.latitude === 0 && v.longitude === 0)
-        ).length;
+        item.fake_gps_count = totalConfirmed - validGpsCount;
       } else {
+        item.gps_tracked_count = 0;
+        item.gps_total_confirmed = 0;
         item.gps_accuracy = null;
         item.fake_gps_count = 0;
       }
@@ -697,28 +736,15 @@ const getUserWiseVisits = async (req, res) => {
         item.working_hours_formatted = null;
       }
 
-      // Order value: sum products_detailed or count visits with product_id
-      // products_detailed may be a JSON array of products with qty/amount; fall back to count
-      let orderTotal = 0;
-      confirmedVisits.forEach(v => {
-        if (v.products_detailed) {
-          try {
-            const pd = typeof v.products_detailed === 'string'
-              ? JSON.parse(v.products_detailed)
-              : v.products_detailed;
-            if (Array.isArray(pd)) {
-              pd.forEach(p => {
-                const qty = Number(p.qty || p.quantity || 0);
-                const price = Number(p.price || p.amount || p.unit_price || 0);
-                orderTotal += qty * price;
-              });
-            }
-          } catch (_) {}
-        }
-      });
-      item.order_value_total = orderTotal > 0
-        ? `₹${orderTotal.toLocaleString('en-IN')}`
+      // Real orders come strictly from the `orders` table (NOT doctor product-detailing visits)
+      const ordAgg = realOrdersByUser.get(String(item.user?.id)) || { count: 0, value: 0 };
+      item.orders_count = ordAgg.count;
+      item.order_value_total = ordAgg.value > 0
+        ? `₹${ordAgg.value.toLocaleString('en-IN', { maximumFractionDigits: 2 })}`
         : null;
+      item.detailed_products_count = confirmedVisits.filter(
+        (v) => v.visit_type === 'doctor' && (v.product_id || (Array.isArray(v.products_detailed) && v.products_detailed.length > 0))
+      ).length;
     });
 
     const firstCallSummary = {
@@ -737,10 +763,33 @@ const getUserWiseVisits = async (req, res) => {
 
     const activeUsersCount = userWiseList.filter(u => u.stats.confirmed_visits > 0).length;
 
-    const confirmedDocCount = doctorVisits.filter(v => v.confirmed || v.visit_confirmed).length;
-    const confirmedChemCount = chemistVisits.filter(v => v.confirmed || v.visit_confirmed).length;
-    const confirmedStkCount = stockistVisits.filter(v => v.confirmed || v.visit_confirmed).length;
+    // Aggregate summary strictly over filtered userWiseList (consistent with total_users & rows)
+    let confirmedDocCount = 0;
+    let scheduledDocCount = 0;
+    let confirmedChemCount = 0;
+    let scheduledChemCount = 0;
+    let confirmedStkCount = 0;
+    let scheduledStkCount = 0;
+    let totalGpsTracked = 0;
+    let totalOrdersCount = 0;
+
+    userWiseList.forEach((u) => {
+      confirmedDocCount += u.stats.doctor_confirmed_count || 0;
+      scheduledDocCount += u.stats.doctor_scheduled_count || 0;
+      confirmedChemCount += u.stats.chemist_confirmed_count || 0;
+      scheduledChemCount += u.stats.chemist_scheduled_count || 0;
+      confirmedStkCount += u.stats.stockist_confirmed_count || 0;
+      scheduledStkCount += u.stats.stockist_scheduled_count || 0;
+      totalGpsTracked += u.gps_tracked_count || 0;
+      totalOrdersCount += u.orders_count || 0;
+    });
+
     const totalConfirmedVisits = confirmedDocCount + confirmedChemCount + confirmedStkCount;
+    const totalScheduledVisits = scheduledDocCount + scheduledChemCount + scheduledStkCount;
+    const totalAllVisits = totalConfirmedVisits + totalScheduledVisits;
+    const gpsAccuracyPct = totalConfirmedVisits > 0
+      ? Math.round((totalGpsTracked / totalConfirmedVisits) * 100)
+      : null;
 
     res.json({
       success: true,
@@ -757,17 +806,20 @@ const getUserWiseVisits = async (req, res) => {
         active_users_with_visits: activeUsersCount,
         total_visits: totalConfirmedVisits,
         total_confirmed_visits: totalConfirmedVisits,
-        total_scheduled_visits: combinedVisits.length - totalConfirmedVisits,
-        total_all_visits: combinedVisits.length,
+        total_scheduled_visits: totalScheduledVisits,
+        total_all_visits: totalAllVisits,
         total_doctor_visits: confirmedDocCount,
         total_doctor_confirmed: confirmedDocCount,
-        total_doctor_scheduled: doctorVisits.length - confirmedDocCount,
+        total_doctor_scheduled: scheduledDocCount,
         total_chemist_visits: confirmedChemCount,
         total_chemist_confirmed: confirmedChemCount,
-        total_chemist_scheduled: chemistVisits.length - confirmedChemCount,
+        total_chemist_scheduled: scheduledChemCount,
         total_stockist_visits: confirmedStkCount,
         total_stockist_confirmed: confirmedStkCount,
-        total_stockist_scheduled: stockistVisits.length - confirmedStkCount
+        total_stockist_scheduled: scheduledStkCount,
+        total_gps_tracked: totalGpsTracked,
+        gps_accuracy_pct: gpsAccuracyPct,
+        total_orders: totalOrdersCount
       },
       pagination: {
         total_users: userWiseList.length,

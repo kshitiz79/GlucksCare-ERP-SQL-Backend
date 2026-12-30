@@ -96,6 +96,7 @@ const getWebDashboardData = async (req, res) => {
 
         const [
             usersCount,
+            totalUsersAll,
             doctorsCount,
             chemistsCount,
             stockistsCount,
@@ -109,6 +110,7 @@ const getWebDashboardData = async (req, res) => {
             recentActivities,
             salesTargetsSummary
         ] = await Promise.all([
+            models.User ? models.User.count({ where: { is_active: true } }) : 0,
             models.User ? models.User.count() : 0,
 
             // Doctors count
@@ -184,6 +186,7 @@ const getWebDashboardData = async (req, res) => {
             dateRange: dateRange.isDateRange ? { startDate: dateRange.startDate, endDate: dateRange.endDate } : null,
             stats: {
                 totalUsers: usersCount,
+                totalUsersAll,
                 totalDoctors: doctorsCount,
                 totalChemists: chemistsCount,
                 totalStockists: stockistsCount,
