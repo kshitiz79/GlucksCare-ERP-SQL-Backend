@@ -13,7 +13,7 @@ const {
   assignAreaToDoctor,
   getVisitedDoctorsInRange,
   getUnvisitedDoctorsInRange,
-  setGlobalUcpmpCap, 
+  setGlobalUcpmpCap,
   setDoctorUcpmpCap,
   getDoctorEditRequests,
   approveDoctorEditRequest,
@@ -95,7 +95,7 @@ router.post('/', authMiddleware, upload.single('geo_image'), createDoctor);
 // UPLOAD doctor geo-image
 router.post('/:id/geo-image', authMiddleware, upload.single('geo_image'), uploadDoctorGeoImage);
 
-// Set global UCPMP annual cap for all doctors
+// Set global UCPMP a nnual cap for all doctors
 router.post('/global-ucpmp-cap', authMiddleware, setGlobalUcpmpCap);
 
 // Set UCPMP annual cap for a specific doctor

@@ -1238,3 +1238,243 @@ exports.cancelVoucher = async (req, res) => {
   }
 };
 
+// 8. Update posted voucher's invoice allocations and payment metadata (without deleting voucher)
+exports.updateVoucher = async (req, res) => {
+  const { models, sequelize } = getModels(req);
+  await ensureVoucherTables(sequelize);
+  const {
+    Voucher,
+    VoucherPaymentAllocation,
+    StockistAdvanceTransaction,
+    InvoiceTracking,
+    Stockist,
+    Bank,
+    PartyOpeningBalance
+  } = models;
+
+  const { id } = req.params;
+  if (!id || !UUID_REGEX.test(id)) {
+    return res.status(400).json({ success: false, message: 'Valid voucher ID is required' });
+  }
+
+  const dbTransaction = await sequelize.transaction();
+  try {
+    const voucher = await Voucher.findByPk(id, { transaction: dbTransaction });
+    if (!voucher) {
+      await dbTransaction.rollback();
+      return res.status(404).json({ success: false, message: 'Voucher not found' });
+    }
+    if (voucher.status === 'cancelled') {
+      await dbTransaction.rollback();
+      return res.status(400).json({ success: false, message: 'Cannot edit a cancelled voucher' });
+    }
+
+    const voucherAmt = parseFloat(voucher.amount || 0);
+    const usedAdvance = parseFloat(voucher.used_advance_amount || 0);
+    const totalFundsAvailable = parseFloat((voucherAmt + usedAdvance).toFixed(2));
+
+    // Resolve optional metadata updates
+    const nextPaymentMode = req.body.payment_mode !== undefined ? String(req.body.payment_mode || '').trim() || voucher.payment_mode : voucher.payment_mode;
+    const nextBankId = req.body.bank_id !== undefined ? (req.body.bank_id || null) : voucher.bank_id;
+    const nextRef = req.body.reference_number !== undefined ? (req.body.reference_number ? String(req.body.reference_number).trim() : null) : voucher.reference_number;
+    const nextRemarks = req.body.remarks !== undefined ? (req.body.remarks ? String(req.body.remarks).trim() : null) : voucher.remarks;
+
+    if (nextPaymentMode === 'Bank' && !nextBankId) {
+      await dbTransaction.rollback();
+      return res.status(400).json({ success: false, message: 'Bank account selection is required when payment mode is Bank' });
+    }
+
+    // Adjust bank current_balance safely if bank_id changed
+    const oldBankId = voucher.bank_id ? String(voucher.bank_id) : null;
+    const newBankIdStr = nextBankId ? String(nextBankId) : null;
+    if (Bank && oldBankId !== newBankIdStr && voucherAmt > 0) {
+      if (oldBankId) {
+        const oldBank = await Bank.findByPk(oldBankId, { transaction: dbTransaction });
+        if (oldBank) {
+          await oldBank.update({ current_balance: Math.max(0, parseFloat(oldBank.current_balance || 0) - voucherAmt) }, { transaction: dbTransaction });
+        }
+      }
+      if (newBankIdStr) {
+        const newBank = await Bank.findByPk(newBankIdStr, { transaction: dbTransaction });
+        if (!newBank) {
+          await dbTransaction.rollback();
+          return res.status(404).json({ success: false, message: 'Selected bank account not found' });
+        }
+        await newBank.increment('current_balance', { by: voucherAmt, transaction: dbTransaction });
+      }
+    }
+
+    let finalAllocated = parseFloat(voucher.allocated_amount || 0);
+    let finalAdvance = parseFloat(voucher.advance_amount || 0);
+
+    // Replace invoice/opening-balance allocations if provided
+    if (Array.isArray(req.body.invoice_allocations)) {
+      const cleaned = [];
+      let sumAlloc = 0;
+
+      for (const raw of req.body.invoice_allocations) {
+        const allocAmt = parseFloat(raw?.allocated_amount || 0);
+        if (!Number.isFinite(allocAmt) || allocAmt <= 0.009) continue;
+
+        const isOb = raw?.allocation_type === 'opening_balance' || Boolean(raw?.opening_balance_id);
+        if (isOb) {
+          const obId = raw.opening_balance_id || raw.invoice_id;
+          if (!obId || !UUID_REGEX.test(String(obId))) continue;
+          const ob = PartyOpeningBalance ? await PartyOpeningBalance.findByPk(obId, { transaction: dbTransaction }) : null;
+          if (!ob || String(ob.stockist_id) !== String(voucher.stockist_id)) {
+            await dbTransaction.rollback();
+            return res.status(400).json({ success: false, message: 'Invalid opening balance selected for this stockist' });
+          }
+          const alreadyOther = await VoucherPaymentAllocation.sum('allocated_amount', {
+            where: {
+              opening_balance_id: obId,
+              voucher_id: { [Op.ne]: id }
+            },
+            transaction: dbTransaction
+          }) || 0;
+          const maxAllow = Math.max(0, parseFloat(ob.amount || 0) - parseFloat(alreadyOther || 0));
+          if (allocAmt > maxAllow + 0.05) {
+            await dbTransaction.rollback();
+            return res.status(400).json({ success: false, message: `Allocation ₹${allocAmt.toFixed(2)} exceeds remaining opening balance ₹${maxAllow.toFixed(2)}` });
+          }
+          cleaned.push({
+            voucher_id: id,
+            invoice_id: null,
+            opening_balance_id: obId,
+            allocation_type: 'opening_balance',
+            allocated_amount: parseFloat(allocAmt.toFixed(2)),
+            notes: raw.notes || 'Opening Balance (B/F)'
+          });
+          sumAlloc += allocAmt;
+        } else {
+          const invId = raw?.invoice_id;
+          if (!invId || !UUID_REGEX.test(String(invId))) continue;
+          const inv = await InvoiceTracking.findByPk(invId, { transaction: dbTransaction });
+          if (!inv || String(inv.stockist_id) !== String(voucher.stockist_id)) {
+            await dbTransaction.rollback();
+            return res.status(400).json({ success: false, message: 'Invalid invoice selected for this stockist' });
+          }
+          let invTotal = parseFloat(inv.amount || 0);
+          if (invTotal <= 0 && inv.taxable_amount) {
+            const taxable = parseFloat(inv.taxable_amount || 0);
+            const disc = parseFloat(inv.discount_amount || 0);
+            const gst = parseFloat(inv.gst_percent || 5);
+            const base = Math.max(0, taxable - disc);
+            invTotal = parseFloat((base + (base * gst) / 100).toFixed(2));
+          }
+          const alreadyOther = await VoucherPaymentAllocation.sum('allocated_amount', {
+            where: {
+              invoice_id: invId,
+              voucher_id: { [Op.ne]: id }
+            },
+            transaction: dbTransaction
+          }) || 0;
+          const maxAllow = Math.max(0, invTotal - parseFloat(alreadyOther || 0));
+          if (allocAmt > maxAllow + 0.05) {
+            await dbTransaction.rollback();
+            return res.status(400).json({ success: false, message: `Allocation ₹${allocAmt.toFixed(2)} exceeds remaining balance ₹${maxAllow.toFixed(2)} on ${inv.invoice_number}` });
+          }
+          cleaned.push({
+            voucher_id: id,
+            invoice_id: invId,
+            opening_balance_id: null,
+            allocation_type: 'invoice',
+            allocated_amount: parseFloat(allocAmt.toFixed(2)),
+            notes: raw.notes || inv.invoice_number || null
+          });
+          sumAlloc += allocAmt;
+        }
+      }
+
+      sumAlloc = parseFloat(sumAlloc.toFixed(2));
+      if (sumAlloc > totalFundsAvailable + 0.05) {
+        await dbTransaction.rollback();
+        return res.status(400).json({
+          success: false,
+          message: `Total allocations (₹${sumAlloc.toFixed(2)}) exceed voucher funds (₹${totalFundsAvailable.toFixed(2)})`
+        });
+      }
+
+      // Replace allocations atomically
+      await VoucherPaymentAllocation.destroy({ where: { voucher_id: id }, transaction: dbTransaction });
+      if (cleaned.length > 0) {
+        await VoucherPaymentAllocation.bulkCreate(cleaned, { transaction: dbTransaction });
+      }
+
+      finalAllocated = sumAlloc;
+      finalAdvance = parseFloat(Math.max(0, totalFundsAvailable - sumAlloc).toFixed(2));
+
+      // Keep advance credit ledger row linked to this voucher in sync
+      if (StockistAdvanceTransaction) {
+        const existingAdvCredit = await StockistAdvanceTransaction.findOne({
+          where: { voucher_id: id, type: 'credit' },
+          transaction: dbTransaction
+        });
+        if (finalAdvance > 0) {
+          if (existingAdvCredit) {
+            await existingAdvCredit.update({
+              amount: finalAdvance,
+              description: `Advance/Credit balance updated on Voucher ${voucher.voucher_number}`
+            }, { transaction: dbTransaction });
+          } else {
+            const curAdv = await calculateStockistAdvanceBalance(StockistAdvanceTransaction, voucher.stockist_id, dbTransaction);
+            await StockistAdvanceTransaction.create({
+              stockist_id: voucher.stockist_id,
+              voucher_id: id,
+              transaction_date: voucher.voucher_date,
+              type: 'credit',
+              amount: finalAdvance,
+              balance_after: parseFloat((curAdv + finalAdvance).toFixed(2)),
+              description: `Advance/Credit balance updated on Voucher ${voucher.voucher_number}`,
+              created_by: req.user?.id || null
+            }, { transaction: dbTransaction });
+          }
+        } else if (existingAdvCredit) {
+          await existingAdvCredit.destroy({ transaction: dbTransaction });
+        }
+      }
+    }
+
+    await voucher.update({
+      payment_mode: nextPaymentMode,
+      bank_id: nextBankId,
+      reference_number: nextRef,
+      remarks: nextRemarks,
+      allocated_amount: finalAllocated,
+      advance_amount: finalAdvance,
+      updated_by: req.user?.id || null
+    }, { transaction: dbTransaction });
+
+    await dbTransaction.commit();
+
+    const updatedVoucher = await Voucher.findByPk(id, {
+      include: [
+        { model: Stockist, as: 'stockist', attributes: ['id', 'firm_name', 'contact_person', 'mobile_number', 'gst_number'] },
+        { model: Bank, as: 'bank', attributes: ['id', 'bank_name', 'account_name', 'account_number', 'current_balance'] },
+        {
+          model: VoucherPaymentAllocation,
+          as: 'allocations',
+          include: [
+            { model: InvoiceTracking, as: 'invoice', required: false, attributes: ['id', 'invoice_number', 'invoice_date', 'amount'] },
+            ...(PartyOpeningBalance ? [{ model: PartyOpeningBalance, as: 'openingBalance', required: false, attributes: ['id', 'amount', 'direction'] }] : [])
+          ]
+        }
+      ]
+    });
+
+    return res.json({
+      success: true,
+      message: `Voucher ${voucher.voucher_number} updated successfully`,
+      data: updatedVoucher
+    });
+  } catch (error) {
+    await dbTransaction.rollback();
+    console.error('Error updating payment voucher:', error);
+    return res.status(500).json({
+      success: false,
+      message: 'Failed to update payment voucher',
+      error: error.message
+    });
+  }
+};
+

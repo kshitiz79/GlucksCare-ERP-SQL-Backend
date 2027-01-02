@@ -122,17 +122,157 @@ const enrichTourPlanDaysWithJointUsers = async (daysOrDay, User) => {
 /**
  * Helper to enrich tour plan(s) and their nested days with full joint work user objects
  */
-const enrichTourPlansWithJointUsers = async (plansOrPlan, User) => {
+const enrichTourPlansWithJointUsers = async (plansOrPlan, User, models = null) => {
   if (!plansOrPlan) return plansOrPlan;
   const isArray = Array.isArray(plansOrPlan);
   const rawPlans = isArray ? plansOrPlan : [plansOrPlan];
 
   const plainPlans = rawPlans.map(p => (p && typeof p.toJSON === 'function' ? p.toJSON() : JSON.parse(JSON.stringify(p))));
 
+  // Optional rich enrichment: managers, headOffices, selectedAsm, handshakeVerifiedBy, day headOffice & CR beats
+  const userIdsForManagers = new Set();
+  const extraUserIds = new Set();
+  const extraHoIds = new Set();
+  const extraBeatIds = new Set();
+
   for (const plan of plainPlans) {
-    if (plan && Array.isArray(plan.days) && plan.days.length > 0) {
+    if (!plan) continue;
+    const ownerId = plan.user?.id || plan.user_id;
+    if (ownerId) userIdsForManagers.add(String(ownerId));
+    if (Array.isArray(plan.days) && plan.days.length > 0) {
       plan.days = await enrichTourPlanDaysWithJointUsers(plan.days, User);
+      plan.days.forEach((d) => {
+        if (d.selected_asm_id) extraUserIds.add(String(d.selected_asm_id));
+        if (d.handshake_verified_by_user_id) extraUserIds.add(String(d.handshake_verified_by_user_id));
+        if (d.head_office_id) extraHoIds.add(String(d.head_office_id));
+        if (d.change_request_beat_id_1) extraBeatIds.add(String(d.change_request_beat_id_1));
+        if (d.change_request_beat_id_2) extraBeatIds.add(String(d.change_request_beat_id_2));
+      });
     }
+  }
+
+  if (models && User) {
+    const { Op } = require('sequelize');
+    const { UserManager, UserHeadOffice, HeadOffice, Beat } = models;
+    const userIdArr = Array.from(userIdsForManagers);
+
+    const [extraUsers, hoRows, beatRows, mgrEdges, uhoRows] = await Promise.all([
+      extraUserIds.size > 0
+        ? User.findAll({
+            where: { id: { [Op.in]: Array.from(extraUserIds) } },
+            attributes: ['id', 'name', 'role', 'employee_code'],
+            raw: true
+          }).catch(() => [])
+        : Promise.resolve([]),
+      HeadOffice && extraHoIds.size > 0
+        ? HeadOffice.findAll({
+            where: { id: { [Op.in]: Array.from(extraHoIds) } },
+            attributes: ['id', 'name'],
+            raw: true
+          }).catch(() => [])
+        : Promise.resolve([]),
+      Beat && extraBeatIds.size > 0
+        ? Beat.findAll({
+            where: { id: { [Op.in]: Array.from(extraBeatIds) } },
+            attributes: ['id', 'name'],
+            raw: true
+          }).catch(() => [])
+        : Promise.resolve([]),
+      UserManager && userIdArr.length > 0
+        ? UserManager.findAll({
+            where: { user_id: { [Op.in]: userIdArr } },
+            attributes: ['user_id', 'manager_id', 'manager_type'],
+            raw: true
+          }).catch(() => [])
+        : Promise.resolve([]),
+      UserHeadOffice && userIdArr.length > 0
+        ? UserHeadOffice.findAll({
+            where: { user_id: { [Op.in]: userIdArr } },
+            attributes: ['user_id', 'head_office_id'],
+            raw: true
+          }).catch(() => [])
+        : Promise.resolve([])
+    ]);
+
+    const mgrIds = Array.from(new Set(mgrEdges.map((e) => e.manager_id).filter(Boolean).map(String)));
+    const ownerHoIds = Array.from(new Set(uhoRows.map((e) => e.head_office_id).filter(Boolean).map(String)));
+
+    const [mgrUsers, ownerHoRows] = await Promise.all([
+      mgrIds.length > 0
+        ? User.findAll({
+            where: { id: { [Op.in]: mgrIds } },
+            attributes: ['id', 'name', 'role', 'employee_code'],
+            raw: true
+          }).catch(() => [])
+        : Promise.resolve([]),
+      HeadOffice && ownerHoIds.length > 0
+        ? HeadOffice.findAll({
+            where: { id: { [Op.in]: ownerHoIds } },
+            attributes: ['id', 'name'],
+            raw: true
+          }).catch(() => [])
+        : Promise.resolve([])
+    ]);
+
+    const extraUserMap = new Map(extraUsers.map((u) => [String(u.id), u]));
+    const mgrUserMap = new Map(mgrUsers.map((u) => [String(u.id), u]));
+    const hoMap = new Map([...hoRows, ...ownerHoRows].map((h) => [String(h.id), h]));
+    const beatMap = new Map(beatRows.map((b) => [String(b.id), b]));
+
+    const managersByUser = new Map();
+    mgrEdges.forEach((e) => {
+      const m = mgrUserMap.get(String(e.manager_id));
+      if (!m) return;
+      const key = String(e.user_id);
+      if (!managersByUser.has(key)) managersByUser.set(key, []);
+      if (!managersByUser.get(key).some((x) => String(x.id) === String(m.id))) {
+        managersByUser.get(key).push({ ...m, manager_type: e.manager_type || 'manager' });
+      }
+    });
+
+    const hosByUser = new Map();
+    uhoRows.forEach((e) => {
+      const h = hoMap.get(String(e.head_office_id));
+      if (!h) return;
+      const key = String(e.user_id);
+      if (!hosByUser.has(key)) hosByUser.set(key, []);
+      if (!hosByUser.get(key).some((x) => String(x.id) === String(h.id))) {
+        hosByUser.get(key).push(h);
+      }
+    });
+
+    plainPlans.forEach((plan) => {
+      if (!plan) return;
+      const ownerId = String(plan.user?.id || plan.user_id || '');
+      const mgrs = managersByUser.get(ownerId) || [];
+      const hos = hosByUser.get(ownerId) || [];
+      if (plan.user) {
+        plan.user.managers = mgrs;
+        plan.user.headOffices = hos;
+      }
+      plan.managers = mgrs;
+      plan.headOffices = hos;
+
+      if (Array.isArray(plan.days)) {
+        plan.days.forEach((d) => {
+          if (d.selected_asm_id && extraUserMap.has(String(d.selected_asm_id))) {
+            d.selectedAsm = extraUserMap.get(String(d.selected_asm_id));
+          }
+          if (d.handshake_verified_by_user_id && extraUserMap.has(String(d.handshake_verified_by_user_id))) {
+            d.handshakeVerifiedBy = extraUserMap.get(String(d.handshake_verified_by_user_id));
+          }
+          if (d.head_office_id && hoMap.has(String(d.head_office_id))) {
+            d.headOffice = hoMap.get(String(d.head_office_id));
+          }
+          if (d.change_request_beat_id_1 && beatMap.has(String(d.change_request_beat_id_1))) {
+            d.changeRequestBeat1 = beatMap.get(String(d.change_request_beat_id_1));
+          }
+          if (d.change_request_beat_id_2 && beatMap.has(String(d.change_request_beat_id_2))) {
+            d.changeRequestBeat2 = beatMap.get(String(d.change_request_beat_id_2));
+          }
+        });
+      }
+    });
   }
 
   return isArray ? plainPlans : plainPlans[0];
@@ -191,7 +331,7 @@ const getMyPlans = async (req, res) => {
       ]
     });
 
-    const enrichedPlans = await enrichTourPlansWithJointUsers(plans, User);
+    const enrichedPlans = await enrichTourPlansWithJointUsers(plans, User, models);
 
     res.json({
       success: true,
@@ -254,7 +394,7 @@ const getPlanById = async (req, res) => {
       });
     }
 
-    const enrichedPlan = await enrichTourPlansWithJointUsers(plan, User);
+    const enrichedPlan = await enrichTourPlansWithJointUsers(plan, User, models);
 
     res.json({
       success: true,
@@ -691,7 +831,7 @@ const getPendingApprovals = async (req, res) => {
       ]
     });
 
-    const enrichedPlans = await enrichTourPlansWithJointUsers(plans, User);
+    const enrichedPlans = await enrichTourPlansWithJointUsers(plans, User, models);
 
     res.json({
       success: true,
@@ -796,7 +936,7 @@ const getAllPlansAdmin = async (req, res) => {
       ]
     });
 
-    const enrichedPlans = await enrichTourPlansWithJointUsers(plans, User);
+    const enrichedPlans = await enrichTourPlansWithJointUsers(plans, User, models);
 
     res.json({
       success: true,

@@ -21,10 +21,14 @@ router.get('/:id', voucherController.getVoucherById);
 // 5. Create a new payment voucher
 router.post('/', voucherController.createVoucher);
 
-// 6. Cancel voucher (soft cancel with rollback)
+// 6. Update voucher allocations and payment metadata (bank / mode / reference / remarks)
+router.put('/:id', voucherController.updateVoucher);
+router.put('/:id/allocations', voucherController.updateVoucher);
+
+// 7. Cancel voucher (soft cancel with rollback)
 router.post('/:id/cancel', voucherController.cancelVoucher);
 
-// 7. Delete voucher (hard delete)
+// 8. Delete voucher (hard delete)
 router.delete('/:id', voucherController.deleteVoucher);
 
 module.exports = router;
